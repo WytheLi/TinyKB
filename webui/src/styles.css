@@ -1,0 +1,30 @@
+:root {
+  color: #132e30;
+  font: 14px/1.6 "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: #fff;
+}
+
+a {
+  color: var(--primary);
+  text-decoration: none;
+}
+
+a:hover {
+  color: var(--primary-hover);
+}
+
+.brand,
+.brand:hover {
+  display: inline-flex;
+  align-items: center;
+  gap: 11px;
+  font-size: 29px;
+  line-height: 1;
+  font-weight: 700;
+  letter-spacing: -1.1px;
+  color: #112f31;
+}
+
+.brand img {
+  width: 43px;
+}

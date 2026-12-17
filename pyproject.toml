@@ -2,14 +2,29 @@
 name = "TinyKB"
 version = "0.1.0"
 description = "开源企业级智能体"
-requires-python = ">=3.12"
+requires-python = ">=3.12, <4.0"
 dependencies = [
+    # Web framework, API Docs
     "django>=5.2.4,<6.0.0",
+    "uvicorn>=0.34",
+    "djangorestframework>=3.16.1",
+    "drf-spectacular[sidecar]>=0.28.0",
+    # Django ecosystem
     "django-environ>=0.14.0",
+    "django-filter>=25.1",
+    "django-redis>=6",
+    # Database, cache
+    "psycopg[binary]>=3.2",
+    "redis>=5",
+    # utils
     "pre-commit>=4.7.0",
+    "jieba>=0.42.1",
+    "pyjwt>=2.10.1",
+    "whitenoise>=6.9",
 ]
 
 [tool.black]
+skip-string-normalization = true
 line-length = 119
 include = '\.pyi?$'
 exclude = '''

@@ -1,6 +1,6 @@
 # TinyKB
 
-TinyKB 是基于 langchain 的开源企业级智能体项目
+TinyKB 基于 langchain 的开源企业级智能体项目
 
 ## 本地运行
 
@@ -18,21 +18,35 @@ if [ ! -e .env ]; then
 fi
 ```
 
-### 3. 检查配置并初始化数据库
-
-`manage.py` 默认使用 `settings.production`。本地运行时显式指定 `settings.development`，下文所有 Django 管理命令都使用这一配置。
-
-```bash
-uv run python manage.py check --settings=settings.development
-uv run python manage.py migrate --settings=settings.development
-```
-
 ### 4. 启动开发服务
 
 ```bash
-uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development
+uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development --noreload
 ```
 
+### 5. 模型变更和独立管理命令
+
+首次建库可直接执行 `migrate` 或运行启动脚本。`migrate --plan` 只预览待执行的操作，不会建表。修改模型后再用 `makemigrations` 生成迁移文件，核对后随代码提交。
+
+```bash
+uv run python manage.py makemigrations --settings=settings.development
+# 可选，预览迁移计划
+uv run python manage.py migrate --plan --settings=settings.development
+# 实际应用迁移，创建或更新数据库表
+uv run python manage.py migrate --noinput --settings=settings.development
+# 收集静态文件
+uv run python manage.py collectstatic --noinput --settings=settings.development
+```
+
+### 6. 运行回归测试
+
+```bash
+uv run python manage.py test --settings=settings.testing
+uv run python manage.py spectacular --validate --fail-on-warn --settings=settings.testing --file schema.yaml
+cd webui
+npx playwright install chromium
+npm test
+```
 
 ## pre-commit 代码检查
 

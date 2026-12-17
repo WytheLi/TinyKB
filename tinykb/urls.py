@@ -1,22 +1,22 @@
-"""
-URL configuration for tinykb project.
+"""TinyKB 管理站点、接口文档和各应用的主路由。"""
 
-The `urlpatterns` list routes URLs to views. For more information please see:
-    https://docs.djangoproject.com/en/5.2/topics/http/urls/
-Examples:
-Function views
-    1. Add an import:  from my_app import views
-    2. Add a URL to urlpatterns:  path('', views.home, name='home')
-Class-based views
-    1. Add an import:  from other_app.views import Home
-    2. Add a URL to urlpatterns:  path('', Home.as_view(), name='home')
-Including another URLconf
-    1. Import the include() function: from django.urls import include, path
-    2. Add a URL to urlpatterns:  path('blog/', include('blog.urls'))
-"""
 from django.contrib import admin
+from django.urls import include
 from django.urls import path
+from django.urls import re_path
+from drf_spectacular.views import SpectacularAPIView
+from drf_spectacular.views import SpectacularRedocView
+from drf_spectacular.views import SpectacularSwaggerView
 
 urlpatterns = [
     path('admin/', admin.site.urls),
+    # 文档页面共用 schema，保留原有下载地址和两条 Swagger UI 入口。
+    path('schema/', SpectacularAPIView.as_view(), name='schema'),
+    re_path(r'^doc\.(?P<format>json|yaml)$', SpectacularAPIView.as_view(), name='schema-json'),
+    path('doc/', SpectacularSwaggerView.as_view(url_name='schema'), name='schema-swagger-ui'),
+    path('docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
+    path('redoc/', SpectacularRedocView.as_view(template_name='common/redoc.html'), name='schema-redoc'),
+    path('api/', include('apps.users.urls')),
+    # 公共路由包含未知接口和前端深链接的兜底规则，必须放在所有业务应用之后。
+    path('', include('apps.common.urls')),
 ]

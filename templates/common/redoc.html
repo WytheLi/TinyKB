@@ -1,0 +1,10 @@
+{% extends "drf_spectacular/redoc.html" %}
+{% block head %}
+  {# 内网部署使用系统字体，保留上游模板加载本地 ReDoc 的逻辑。 #}
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  {# ReDoc 侧栏默认会从外网加载图标，限制图片来源并保留其文字署名。 #}
+  <meta http-equiv="Content-Security-Policy" content="img-src 'self' data:">
+  <title>{{ title|default:"TinyKB API" }}</title>
+  <style>body { margin: 0; padding: 0; }</style>
+{% endblock %}

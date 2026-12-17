@@ -9,13 +9,19 @@ https://docs.djangoproject.com/en/5.2/topics/settings/
 For the full list of settings and their values, see
 https://docs.djangoproject.com/en/5.2/ref/settings/
 """
+
 import os
+import sys
 from pathlib import Path
+from urllib.parse import quote
 
 import environ
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
+
+# Add apps directory to system path
+sys.path.insert(0, os.path.join(BASE_DIR, 'apps'))
 
 # Load environment variables
 env = environ.Env()
@@ -42,16 +48,24 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
+    'rest_framework',
+    'drf_spectacular',
+    'drf_spectacular_sidecar',
+    'django_filters',
+    'apps.common.apps.CommonConfig',
+    'apps.users.apps.UsersConfig',
 ]
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'core.middleware.exceptions.AppExceptionMiddleware',
 ]
 
 ROOT_URLCONF = 'tinykb.urls'
@@ -59,7 +73,7 @@ ROOT_URLCONF = 'tinykb.urls'
 TEMPLATES = [
     {
         'BACKEND': 'django.template.backends.django.DjangoTemplates',
-        'DIRS': [],
+        'DIRS': [BASE_DIR / 'templates'],
         'APP_DIRS': True,
         'OPTIONS': {
             'context_processors': [
@@ -72,6 +86,7 @@ TEMPLATES = [
 ]
 
 WSGI_APPLICATION = 'tinykb.wsgi.application'
+ASGI_APPLICATION = 'tinykb.asgi.application'
 
 
 # Database
@@ -79,11 +94,18 @@ WSGI_APPLICATION = 'tinykb.wsgi.application'
 
 DATABASES = {
     'default': {
-        'ENGINE': 'django.db.backends.sqlite3',
-        'NAME': BASE_DIR / 'db.sqlite3',
+        'ENGINE': 'django.db.backends.postgresql',
+        'NAME': env('DB_NAME', default='tinykb'),
+        'USER': env('DB_USER', default='postgres'),
+        'PASSWORD': env('DB_PASSWORD', default=''),
+        'HOST': env('DB_HOST', default='127.0.0.1'),
+        'PORT': env('DB_PORT', default='5432'),
+        'OPTIONS': {},
+        'TEST': {
+            'NAME': 'test_tinykb',
+        },
     }
 }
-
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -119,9 +141,117 @@ USE_TZ = True
 # Static files (CSS, JavaScript, Images)
 # https://docs.djangoproject.com/en/5.2/howto/static-files/
 
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
+STATIC_ROOT = BASE_DIR / 'staticfiles'
+WEBUI_DIST = BASE_DIR / 'webui' / 'dist'
+STATICFILES_DIRS = [('webui', WEBUI_DIST)] if WEBUI_DIST.is_dir() else []
 
 # Default primary key field type
 # https://docs.djangoproject.com/en/5.2/ref/settings/#default-auto-field
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
+
+# 指定用户模型
+AUTH_USER_MODEL = 'users.User'
+AUTHENTICATION_BACKENDS = ['core.auth_backends.AuthenticationBackend']
+
+# 同一 Redis 实例中按用途隔离键，避免令牌、验证码和锁互相覆盖。
+REDIS_HOSTNAME = env('REDIS_HOSTNAME', default='127.0.0.1')
+REDIS_PORT = env.int('REDIS_PORT', default=6379)
+REDIS_PASSWORD = env('REDIS_PASSWORD', default='')
+REDIS_DB = env.int('REDIS_DB', default=0)
+REDIS_URL = env(
+    'REDIS_URL',
+    default=f'''redis://:{quote(REDIS_PASSWORD, safe='')}@{REDIS_HOSTNAME}:{REDIS_PORT}/{REDIS_DB}''',
+)
+CACHES = {
+    alias: {
+        'BACKEND': 'django_redis.cache.RedisCache',
+        'LOCATION': REDIS_URL,
+        'KEY_PREFIX': f'tinykb:{alias}',
+        'OPTIONS': {
+            'CLIENT_CLASS': 'django_redis.client.DefaultClient',
+            'SERIALIZER': 'django_redis.serializers.json.JSONSerializer',
+            'SOCKET_CONNECT_TIMEOUT': 3,
+            'SOCKET_TIMEOUT': 3,
+            'CONNECTION_POOL_KWARGS': {'max_connections': env.int('REDIS_MAX_CONNECTIONS', default=100)},
+        },
+    }
+    for alias in ('default', 'user_cache', 'token_cache')
+}
+
+# 管理站点保留 Django 会话认证，REST 接口默认要求 JWT 和有效的 Redis 登录记录。
+JWT_USER_MODEL = 'users.User'
+JWT_AUTH_HEADER_PREFIX = env('JWT_AUTH_HEADER_PREFIX', default='JWT')
+JWT_EXPIRATION_DELTA = env.int('JWT_EXPIRATION_DELTA', default=7200)
+JWT_ALGORITHM = 'HS256'
+JWT_LEEWAY = env.int('JWT_LEEWAY', default=0)
+REST_FRAMEWORK = {
+    'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'DEFAULT_AUTHENTICATION_CLASSES': ['core.authentication.JWTTokenAuthentication'],
+    'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
+    'DEFAULT_RENDERER_CLASSES': ['rest_framework.renderers.JSONRenderer'],
+    'DEFAULT_FILTER_BACKENDS': ['django_filters.rest_framework.DjangoFilterBackend'],
+    'EXCEPTION_HANDLER': 'core.middleware.exceptions.handle_exception',
+}
+
+# OpenAPI 3.0接口文档
+SPECTACULAR_SETTINGS = {
+    'TITLE': 'TinyKB API',
+    'DESCRIPTION': f'受保护接口的请求头格式为 `Authorization: {JWT_AUTH_HEADER_PREFIX} <token>`。',
+    'VERSION': 'v1',
+    'SERVE_INCLUDE_SCHEMA': False,
+    'SERVE_AUTHENTICATION': [],
+    'SERVE_PERMISSIONS': ['rest_framework.permissions.AllowAny'],
+    'COMPONENT_SPLIT_REQUEST': True,
+    # 使用 sidecar 随应用发布文档资源，内网部署无需访问外部 CDN。
+    'SWAGGER_UI_DIST': 'SIDECAR',
+    'SWAGGER_UI_FAVICON_HREF': 'SIDECAR',
+    'REDOC_DIST': 'SIDECAR',
+    'SWAGGER_UI_SETTINGS': {
+        'validatorUrl': None,
+        'deepLinking': True,
+        'defaultModelRendering': 'example',
+        'displayRequestDuration': True,
+    },
+}
+
+EMAIL_BACKEND = env('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
+EMAIL_HOST = env('EMAIL_HOST', default='localhost')
+EMAIL_PORT = env.int('EMAIL_PORT', default=25)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', default='')
+EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=False)
+EMAIL_USE_SSL = env.bool('EMAIL_USE_SSL', default=False)
+EMAIL_TIMEOUT = 10
+DEFAULT_FROM_EMAIL = env('EMAIL_ADDRESS', default='').strip() or EMAIL_HOST_USER or 'noreply@tinykb.com'
+VERIFICATION_CODE_EXPIRE_TIME = 30 * 60
+VERIFICATION_CODE_COOLDOWN = 60
+
+# Logging
+LOG_LEVEL = env('LOG_LEVEL', default='INFO')
+LOGGING = {
+    'version': 1,
+    'disable_existing_loggers': False,
+    'formatters': {
+        'standard': {'format': '%(levelname)s %(asctime)s %(module)s %(process)d %(thread)d %(message)s'},
+    },
+    'handlers': {'console': {'class': 'logging.StreamHandler', 'formatter': 'standard'}},
+    'root': {'handlers': ['console'], 'level': LOG_LEVEL},
+    'loggers': {
+        'django': {'handlers': [], 'propagate': True, 'level': LOG_LEVEL},
+        'django.server': {'handlers': [], 'propagate': True, 'level': LOG_LEVEL},
+    },
+}
+if env.bool('LOG_TO_FILE', default=False):
+    log_path = Path(env('LOG_PATH', default=str(BASE_DIR / 'logs')))
+    log_path.mkdir(parents=True, exist_ok=True)
+    LOGGING['handlers']['file'] = {
+        'class': 'logging.handlers.RotatingFileHandler',
+        'filename': log_path / 'tinykb.log',
+        'formatter': 'standard',
+        'encoding': 'utf-8',
+        'maxBytes': 5 * 1024 * 1024,
+        'backupCount': 5,
+    }
+    LOGGING['root']['handlers'].append('file')
