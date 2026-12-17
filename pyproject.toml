@@ -1,0 +1,40 @@
+[project]
+name = "TinyKB"
+version = "0.1.0"
+description = "开源企业级智能体"
+requires-python = ">=3.12"
+dependencies = [
+    "django>=5.2.4,<6.0.0",
+    "django-environ>=0.14.0",
+    "pre-commit>=4.7.0",
+]
+
+[tool.black]
+line-length = 119
+include = '\.pyi?$'
+exclude = '''
+/(
+    \.git
+  | \.venv
+  | __pycache__
+  | venv
+)/
+'''
+
+[tool.isort]
+profile = "black"
+multi_line_output = 3
+line_length = 119
+force_single_line = true
+
+# Flake8-pyproject lets the Flake8 hook read these settings.
+[tool.flake8]
+ignore = ["W503", "E203"]
+exclude = ["*migrations*", "*.pyc", ".git", "__pycache__"]
+per-file-ignores = ["*/__init__.py: F401,F403,F405"]
+max-line-length = 129
+max-complexity = 21
+format = "pylint"
+show-source = true
+statistics = true
+count = true
