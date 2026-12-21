@@ -103,6 +103,21 @@ class CommonViewsTests(SimpleTestCase):
         token = component(login['content']['application/json']['schema'])
         self.assertEqual(token['properties']['data']['type'], 'string')
 
+    def test_pagination_parameters(self):
+        """分页参数仅出现在路径中，文档与请求序列化器使用相同的边界。"""
+        paths = self.client.get('/doc.json').json()['paths']
+        pages = [path for path in paths if path.endswith('/{current_page}/{page_size}')]
+        self.assertTrue(pages)
+        for path in pages:
+            with self.subTest(path=path):
+                params = [p for p in paths[path]['get']['parameters'] if p['name'] in ('current_page', 'page_size')]
+                self.assertEqual(len(params), 2)
+                self.assertTrue(all(p['in'] == 'path' and p['required'] for p in params))
+                fields = {p['name']: p['schema'] for p in params}
+                self.assertEqual(fields['current_page']['minimum'], 0)
+                self.assertEqual(fields['page_size']['minimum'], 1)
+                self.assertEqual(fields['page_size']['maximum'], 100)
+
     def test_route_boundaries(self):
         """Vue 深链接不截获 Django 管理站点、API 错误和缺失静态资源。"""
         with TemporaryDirectory() as directory:
@@ -113,6 +128,8 @@ class CommonViewsTests(SimpleTestCase):
                     with self.subTest(path=path):
                         self.assertContains(self.client.get(path), 'TinyKB')
                 self.assertEqual(self.client.get('/admin/').status_code, 302)
+                self.assertNotIn('X-Frame-Options', self.client.get('/chat/public-token'))
+                self.assertEqual(self.client.get('/setting')['X-Frame-Options'], 'DENY')
                 self.assertEqual(self.client.get('/static/missing.js').status_code, 404)
                 missing = self.client.get('/api/unknown')
                 self.assertEqual(missing.status_code, 404)

@@ -1,10 +1,28 @@
 """各应用共用的 OpenAPI 认证方案和标准响应。"""
 
 from drf_spectacular.authentication import TokenScheme
+from drf_spectacular.utils import OpenApiParameter
 from drf_spectacular.utils import extend_schema_serializer
 from rest_framework import serializers
 
+from core.serializers import MAX_PAGE_SIZE
 from core.stat_code import StatCode
+
+# 分页值来自路由，避免以查询参数的形式重复出现在接口文档中。
+PAGE_PARAMETERS = [
+    OpenApiParameter(
+        'current_page',
+        {'type': 'integer', 'minimum': 0},
+        location=OpenApiParameter.PATH,
+        description='从 1 开始，传 0 或超过总页数时返回末页。',
+    ),
+    OpenApiParameter(
+        'page_size',
+        {'type': 'integer', 'minimum': 1, 'maximum': MAX_PAGE_SIZE},
+        location=OpenApiParameter.PATH,
+        description='每页记录数。',
+    ),
+]
 
 
 class JWTAuthenticationScheme(TokenScheme):

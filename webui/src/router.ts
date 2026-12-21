@@ -21,13 +21,41 @@ const router = createRouter({
       name: 'home',
       meta: { requiresAuth: true, title: '首页' },
       component: () => import('@/views/Home.vue'),
-      children: sections.map(({ name, title }) => ({
-        path: name,
-        name,
-        meta: { title },
-        component: () => import('@/views/Section.vue')
-      }))
+      children: [
+        { path: 'first', name: 'first', meta: { title: '首页' }, component: () => import('@/views/Section.vue') },
+        { path: 'app', name: 'app', meta: { title: '应用' }, component: () => import('@/views/application/Catalog.vue') },
+        { path: 'application', name: 'application', meta: { title: '应用', menu: 'app' }, component: () => import('@/views/application/Catalog.vue') },
+        { path: 'application/create', name: 'CreateApplication', meta: { title: '创建应用', menu: 'app' }, component: () => import('@/views/application/Editor.vue') },
+        {
+          path: 'application/:id',
+          meta: { menu: 'app', detail: 'application' },
+          children: [
+            { path: '', redirect: { name: 'AppOverview' } },
+            { path: 'overview', name: 'AppOverview', meta: { title: '概览' }, component: () => import('@/views/application/Overview.vue') },
+            { path: 'setting', name: 'AppSetting', meta: { title: '应用设置' }, component: () => import('@/views/application/Editor.vue') },
+            { path: 'hit-test', name: 'AppHitTest', meta: { title: '命中测试' }, component: () => import('@/views/workspace/HitTest.vue') },
+            { path: 'log', name: 'Log', meta: { title: '对话日志' }, component: () => import('@/views/application/Logs.vue') }
+          ]
+        },
+        { path: 'dataset', name: 'dataset', meta: { title: '数据集' }, component: () => import('@/views/dataset/Catalog.vue') },
+        { path: 'dataset/:type(create|upload)', name: 'CreateDataset', meta: { title: '导入文档', menu: 'dataset' }, component: () => import('@/views/dataset/Import.vue') },
+        {
+          path: 'dataset/:id',
+          meta: { menu: 'dataset', detail: 'dataset' },
+          children: [
+            { path: '', redirect: { name: 'Document' } },
+            { path: 'document', name: 'Document', meta: { title: '文档' }, component: () => import('@/views/dataset/Documents.vue') },
+            { path: 'setting', name: 'DatasetSetting', meta: { title: '知识库设置' }, component: () => import('@/views/dataset/Settings.vue') },
+            { path: 'hit-test', name: 'DatasetHitTest', meta: { title: '命中测试' }, component: () => import('@/views/workspace/HitTest.vue') },
+            { path: ':documentId', name: 'Paragraph', meta: { title: '分段' }, component: () => import('@/views/dataset/Paragraphs.vue') }
+          ]
+        },
+        { path: 'setting', alias: '/setting/team', name: 'setting', meta: { title: '团队管理', detail: 'setting' }, component: () => import('@/views/Team.vue') },
+        { path: 'template', alias: '/setting/models', name: 'template', meta: { title: '模型管理', detail: 'setting', menu: 'setting' }, component: () => import('@/views/Models.vue') }
+      ]
     },
+    // 匿名访问链接使用应用自己的临时凭证，不走管理页面登录守卫。
+    { path: '/chat/:accessToken', alias: '/ui/chat/:accessToken', name: 'Chat', meta: { title: '对话' }, component: () => import('@/views/application/Chat.vue') },
     { path: '/login', name: 'login', component: account, meta: { title: '登录' } },
     { path: '/register', name: 'register', component: account, meta: { title: '注册' } },
     { path: '/forgot_password', name: 'forgot_password', component: account, meta: { title: '忘记密码' } },

@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 import environ
+from celery.schedules import crontab
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -54,6 +55,10 @@ INSTALLED_APPS = [
     'django_filters',
     'apps.common.apps.CommonConfig',
     'apps.users.apps.UsersConfig',
+    'apps.setting',
+    'apps.dataset',
+    'apps.embedding',
+    'apps.application',
 ]
 
 MIDDLEWARE = [
@@ -106,6 +111,23 @@ DATABASES = {
         },
     }
 }
+
+# 生产部署建议独立指定稳定密钥，避免轮换 Django SECRET_KEY 时影响已保存的模型。
+MODEL_ENCRYPTION_KEY = env('MODEL_ENCRYPTION_KEY', default=SECRET_KEY)
+AZURE_OPENAI_API_VERSION = env('AZURE_OPENAI_API_VERSION', default='2024-10-21')
+MODEL_VERIFY_ON_SAVE = env.bool('MODEL_VERIFY_ON_SAVE', default=True)
+# 公共目录仅使用运维配置的查询凭据，不读取用户保存的个人模型密钥。
+QIANFAN_CATALOG_API_KEY = env('QIANFAN_CATALOG_API_KEY', default='').strip()
+AZURE_OPENAI_CATALOG_ENDPOINT = env('AZURE_OPENAI_CATALOG_ENDPOINT', default='').strip()
+AZURE_OPENAI_CATALOG_API_KEY = env('AZURE_OPENAI_CATALOG_API_KEY', default='').strip()
+# 限制单次同步抓取数量，避免指向大型站点时耗尽工作进程。
+WEB_SYNC_MAX_PAGES = max(1, min(100, env.int('WEB_SYNC_MAX_PAGES', default=20)))
+
+# 可选语义模型使用本地已准备的权重，空配置使用内置分词向量。
+EMBEDDING_MODEL_NAME = env('EMBEDDING_MODEL_NAME', default='')
+EMBEDDING_MODEL_PATH = env('EMBEDDING_MODEL_PATH', default='')
+EMBEDDING_DEVICE = env('EMBEDDING_DEVICE', default='cpu')
+VECTOR_STORE_NAME = env('VECTOR_STORE_NAME', default='local')
 
 # Password validation
 # https://docs.djangoproject.com/en/5.2/ref/settings/#auth-password-validators
@@ -180,6 +202,22 @@ CACHES = {
     for alias in ('default', 'user_cache', 'token_cache')
 }
 
+# Beat 独立调度，所有 Web 进程与 Worker 通过 Redis 共享更新后的模型目录。
+CELERY_BROKER_URL = env('CELERY_BROKER_URL', default=REDIS_URL)
+CELERY_BROKER_TRANSPORT_OPTIONS = {'global_keyprefix': 'tinykb:celery:'}
+CELERY_TASK_DEFAULT_QUEUE = 'tinykb'
+CELERY_TASK_IGNORE_RESULT = True
+CELERY_WORKER_HIJACK_ROOT_LOGGER = False
+CELERY_TIMEZONE = TIME_ZONE
+CELERY_BEAT_SCHEDULE = {
+    'refresh-provider-models': {
+        'task': 'apps.setting.tasks.refresh_provider_models',
+        'schedule': crontab(minute='*/30'),
+        # 队列积压时丢弃过期的同步请求，避免恢复后集中访问供应商。
+        'options': {'expires': 1800},
+    },
+}
+
 # 管理站点保留 Django 会话认证，REST 接口默认要求 JWT 和有效的 Redis 登录记录。
 JWT_USER_MODEL = 'users.User'
 JWT_AUTH_HEADER_PREFIX = env('JWT_AUTH_HEADER_PREFIX', default='JWT')
@@ -197,6 +235,10 @@ REST_FRAMEWORK = {
 
 # OpenAPI 3.0接口文档
 SPECTACULAR_SETTINGS = {
+    'ENUM_NAME_OVERRIDES': {
+        'ResourceKindEnum': [('DATASET', '数据集'), ('APPLICATION', '应用')],
+        'VerificationPurposeEnum': ['register', 'reset_password'],
+    },
     'TITLE': 'TinyKB API',
     'DESCRIPTION': f'受保护接口的请求头格式为 `Authorization: {JWT_AUTH_HEADER_PREFIX} <token>`。',
     'VERSION': 'v1',

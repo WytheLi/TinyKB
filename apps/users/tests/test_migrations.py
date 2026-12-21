@@ -94,8 +94,8 @@ class RoleMigrationTests(TransactionTestCase):
         self.assertFalse(Group.objects.get(pk=ids['USER']).permissions.exists())
         self.assertEqual(Group.objects.get(name='SESSION').pk, ids['SESSION'])
 
-    def test_date_joined_uses_each_accounts_creation_time(self):
-        """按账户各自的创建时间回填注册时间，并保留原审计时间和分组。"""
+    def test_initialize_teams_preserves_joined_time_and_groups(self):
+        """团队初始化不覆盖历史账户的加入日期、审计时间和分组。"""
         old = self.migrate_to(self.after)
         OldUser = old.get_model('users', 'User')
         group = old.get_model('auth', 'Group').objects.get(name='USER')
@@ -107,12 +107,15 @@ class RoleMigrationTests(TransactionTestCase):
             # 直接更新历史值，避开 auto_now_add，确保两条记录的创建时间不同。
             created_at = timezone.now() - timedelta(days=days)
             OldUser.objects.filter(pk=user.pk).update(created_at=created_at)
-            history[user.pk] = (created_at, user.updated_at)
+            history[user.pk] = (created_at, user.updated_at, user.date_joined)
 
-        User = self.migrate_to(('users', '0003_user_date_joined')).get_model('users', 'User')
-        for pk, (created_at, updated_at) in history.items():
+        migrated = self.migrate_to(('setting', '0002_initialize_teams'))
+        User = migrated.get_model('users', 'User')
+        Team = migrated.get_model('setting', 'Team')
+        for pk, (created_at, updated_at, joined) in history.items():
             with self.subTest(pk=pk):
                 user = User.objects.get(pk=pk)
-                self.assertEqual(user.date_joined, created_at)
+                self.assertEqual(user.date_joined, joined)
+                self.assertEqual(Team.objects.get(user_id=pk).name, f'{user.username}的团队')
                 self.assertEqual((user.created_at, user.updated_at), (created_at, updated_at))
                 self.assertEqual(user.groups.get().pk, group.pk)

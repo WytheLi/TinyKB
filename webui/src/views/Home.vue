@@ -3,6 +3,8 @@ import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DownOutlined, LockOutlined, LogoutOutlined } from '@ant-design/icons-vue'
 import { Avatar, Dropdown, Layout, LayoutContent, LayoutHeader, Menu, MenuItem, Modal } from 'ant-design-vue'
+import WorkspaceNav from '@/components/workspace/WorkspaceNav.vue'
+import '@/workspace.css'
 import AccountForm from '@/components/AccountForm.vue'
 import { sections } from '@/router'
 import { reportAccountError } from '@/accountError'
@@ -33,7 +35,7 @@ async function logout() {
   <Layout class="workspace">
     <LayoutHeader class="topbar">
       <RouterLink to="/" class="brand"><img src="@/assets/tinykb.svg" alt="" />TinyKB</RouterLink>
-      <Menu class="navigation" mode="horizontal" :selected-keys="[String(route.name)]">
+      <Menu class="navigation" mode="horizontal" :selected-keys="[String(route.meta.menu || route.name)]">
         <MenuItem v-for="section in sections" :key="section.name">
           <template #icon><component :is="section.icon" /></template>
           <RouterLink :to="{ name: section.name }">{{ section.title }}</RouterLink>
@@ -60,10 +62,15 @@ async function logout() {
       </Dropdown>
     </LayoutHeader>
     <LayoutContent class="main-panel">
-      <RouterView v-if="route.name !== 'home'" />
+      <WorkspaceNav v-if="route.meta.detail" />
+      <RouterView v-if="route.name !== 'home'" :key="route.fullPath" />
       <div v-else class="welcome">
         <img src="@/assets/tinykb.svg" alt="" />
         <h1>欢迎使用 TinyKB</h1>
+        <div class="wk-toolbar">
+          <RouterLink to="/application">查看应用 →</RouterLink>
+          <RouterLink to="/dataset">管理知识库 →</RouterLink>
+        </div>
       </div>
     </LayoutContent>
     <!-- 关闭即销毁输入内容，下次打开重新从当前用户读取邮箱。 -->
@@ -122,11 +129,17 @@ async function logout() {
   font-size: 10px;
 }
 .main-panel {
-  display: grid;
-  place-items: center;
-  padding: 32px;
+  width: min(100%, 1480px);
+  margin-inline: auto;
+  padding: clamp(18px, 3.4vw, 48px);
+  min-width: 0;
+}
+.welcome .wk-toolbar {
+  justify-content: center;
+  gap: 30px;
 }
 .welcome {
+  padding-top: 20vh;
   text-align: center;
 }
 .welcome img {

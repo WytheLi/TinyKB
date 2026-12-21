@@ -36,7 +36,11 @@ class AuthenticationBackend(ModelBackend):
             user_model().set_password(password)
             return None
 
-        user = candidates[0]
+        # 只有凭据唯一匹配时才能登录
+        matches = [candidate for candidate in candidates if candidate.check_password(password)]
+        if len(matches) != 1:
+            return None
+        user = matches[0]
         if self.user_can_authenticate(user):
             return user
         # 默认遵循 Django 的认证失败约定，业务登录接口保留独立的禁用提示。

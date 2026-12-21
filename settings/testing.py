@@ -7,6 +7,17 @@ from .base import *  # noqa: F403, F401
 
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
 EMAIL_BACKEND = 'django.core.mail.backends.locmem.EmailBackend'
+# 回归测试不加载生产权重，不调用真实供应商。
+EMBEDDING_MODEL_NAME = ''
+MODEL_VERIFY_ON_SAVE = False
+# 回归测试显式注入模拟的供应商配置，不使用开发或生产队列。
+QIANFAN_CATALOG_API_KEY = ''
+AZURE_OPENAI_CATALOG_ENDPOINT = ''
+AZURE_OPENAI_CATALOG_API_KEY = ''
+CELERY_BROKER_URL = 'memory://'
+CELERY_TASK_ALWAYS_EAGER = True
+CELERY_TASK_EAGER_PROPAGATES = True
+VECTOR_STORE_NAME = 'local'
 # 测试不要求预先收集生产静态文件。
 WHITENOISE_AUTOREFRESH = True
 WHITENOISE_USE_FINDERS = True

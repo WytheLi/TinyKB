@@ -17,6 +17,9 @@ urlpatterns = [
     path('docs/', SpectacularSwaggerView.as_view(url_name='schema'), name='swagger-ui'),
     path('redoc/', SpectacularRedocView.as_view(template_name='common/redoc.html'), name='schema-redoc'),
     path('api/', include('apps.users.urls')),
+    path('api/', include('apps.setting.urls')),
+    path('api/', include('apps.dataset.urls')),
+    path('api/', include('apps.application.urls')),
     # 公共路由包含未知接口和前端深链接的兜底规则，必须放在所有业务应用之后。
     path('', include('apps.common.urls')),
 ]

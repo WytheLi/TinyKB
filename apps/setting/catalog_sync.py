@@ -1,0 +1,129 @@
+"""从供应商接口获取并校验完整的公共对话模型列表，再交给目录服务落库。"""
+
+import json
+import time
+from datetime import datetime
+from http.client import HTTPSConnection
+from urllib.parse import urlencode
+
+from django.conf import settings
+from django.utils import timezone
+
+from . import model_catalog
+from . import providers
+from .model_catalog import CatalogError
+
+MAX_RESPONSE_BYTES = 4 * 1024 * 1024
+
+
+def request_models(host, path, headers):
+    """只向指定 HTTPS 主机发出 GET，不跟随重定向，限制等待时间和响应大小。"""
+    connection = HTTPSConnection(host, timeout=15)
+    try:
+        connection.request('GET', path, headers={'Accept': 'application/json', **headers})
+        response = connection.getresponse()
+        if response.status != 200:
+            raise CatalogError(f'模型列表请求失败 HTTP {response.status}')
+        raw = response.read(MAX_RESPONSE_BYTES + 1)
+        if len(raw) > MAX_RESPONSE_BYTES:
+            raise CatalogError('模型列表响应过大')
+        payload = json.loads(raw)
+    finally:
+        connection.close()
+    # 两家供应商均一次返回完整 data 数组，不用残缺的分页结果覆盖旧目录。
+    if not isinstance(payload, dict) or payload.get('error') or payload.get('nextLink') or payload.get('has_more'):
+        raise CatalogError('模型列表响应不完整')
+    rows = payload.get('data')
+    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
+        raise CatalogError('无效的模型列表')
+    return rows
+
+
+def qianfan_chat(row):
+    """根据千帆模型类型、接入点和输入输出模态筛选可用于文字对话的模型。"""
+    if row.get('type') not in (None, 'chat') or row.get('status') not in (None, 'active', 'new', 'soon_offline'):
+        return False
+    endpoints = row.get('endpoints')
+    if isinstance(endpoints, str):
+        endpoints = [item.strip() for item in endpoints.split(',')]
+    # type 和 endpoints 都是可选字段，至少一项需要明确表示支持对话。
+    if endpoints is None and not row.get('type'):
+        return False
+    if endpoints is not None and '/v2/chat/completions' not in endpoints:
+        return False
+    architecture = row.get('architecture') or {}
+    for field in ('input_modalities', 'output_modalities'):
+        if field in architecture and 'text' not in architecture[field]:
+            return False
+    # 某些版本只返回类似 text+image->text 的简写。
+    modality = architecture.get('modality')
+    return not modality or all('text' in side.split('+') for side in modality.split('->'))
+
+
+def azure_chat(row):
+    """Azure 资源返回的专属微调模型不能加入所有用户共享的基础模型列表。"""
+    capabilities = row.get('capabilities') or {}
+    return (
+        not row.get('fine_tune')
+        and not row.get('model')
+        and row.get('status') in (None, 'succeeded')
+        and capabilities.get('chat_completion') is True
+        and capabilities.get('inference') is not False
+    )
+
+
+def public_models(provider, rows):
+    """限制共享数据为调用 ID、展示名称和退役时间，排除账号额度及不支持的模型。"""
+    eligible = qianfan_chat if provider == providers.WENXIN else azure_chat
+    models = {}
+    now = time.time()
+    for row in rows:
+        if not eligible(row):
+            continue
+        name = row.get('id')
+        if not isinstance(name, str) or not 0 < len(name) <= 128 or not name.isprintable() or name.strip() != name:
+            raise CatalogError('无效的模型标识')
+        if provider == providers.WENXIN:
+            label = row.get('model_name') or name
+            if not isinstance(label, str):
+                raise CatalogError('无效的模型名称')
+            expires = row.get('shutdown_time')
+        else:
+            label = name
+            expires = (row.get('deprecation') or {}).get('inference')
+        retired_at = None
+        if expires is not None:
+            # 兼容秒、毫秒时间戳，在两次同步之间也按已公布的时间停止展示。
+            if expires >= 10**12:
+                expires /= 1000
+            if expires <= now:
+                continue
+            retired_at = datetime.fromtimestamp(expires, tz=timezone.get_default_timezone())
+        elif provider == providers.WENXIN and row.get('status') == 'soon_offline':
+            label = f'{label}（即将下线）'
+        if len(label) > 256:
+            raise CatalogError('无效的模型名称')
+        models[name] = {'label': label, 'retired_at': retired_at}
+    return models
+
+
+def refresh_catalog(provider):
+    """目录凭据只在 Worker 中读取，不进入任务消息、缓存或日志。未配置时跳过。"""
+    if provider == providers.WENXIN:
+        key = settings.QIANFAN_CATALOG_API_KEY
+        if not key:
+            return 0
+        rows = request_models(providers.QIANFAN_HOST, '/v2/models', {'Authorization': 'Bearer ' + key})
+    elif provider == providers.AZURE:
+        key = settings.AZURE_OPENAI_CATALOG_API_KEY
+        endpoint = settings.AZURE_OPENAI_CATALOG_ENDPOINT
+        if not key or not endpoint:
+            return 0
+        host = providers.azure_host(endpoint)
+        query = urlencode({'api-version': settings.AZURE_OPENAI_API_VERSION})
+        rows = request_models(host, '/openai/models?' + query, {'api-key': key})
+    else:
+        raise CatalogError('无效的模型供应商')
+
+    # 完整响应先在事务外解析，失败时保留上次成功的结果。
+    return model_catalog.publish(provider, public_models(provider, rows))

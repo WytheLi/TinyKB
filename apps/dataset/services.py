@@ -1,0 +1,353 @@
+"""知识库读写、关联权限、文档计数与索引的一致性处理。"""
+
+from itertools import batched
+from uuid import UUID
+
+from django.db import transaction
+from django.db.models import Count
+from django.db.models import OuterRef
+from django.db.models import Q
+from django.db.models import Subquery
+from django.db.models import Sum
+from django.db.models.functions import Length
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
+
+from apps.application.models import Application
+from apps.application.models import ApplicationDatasetMapping
+from apps.embedding.models import Embedding
+from apps.embedding.services import index_rows
+from apps.embedding.services import reindex
+from apps.setting.access import visible
+from apps.setting.models import TeamMemberPermission
+
+from .models import Dataset
+from .models import Document
+from .models import Paragraph
+from .models import Problem
+from .models import Status
+from .models import Type
+
+
+def fields(instance, *names):
+    """沿用旧版时间字段，业务 UUID 转成字符串，用户编号保留整数类型。"""
+    result = {
+        'id': str(instance.pk),
+        'create_time': instance.created_at,
+        'update_time': instance.updated_at,
+    }
+    for name in names:
+        value = getattr(instance, name)
+        result[name] = str(value) if isinstance(value, UUID) else value
+    return result
+
+
+def annotated_datasets(queryset=None):
+    """关联应用数量单独聚合，避免多表连接导致文档字数累乘。"""
+    links = (
+        ApplicationDatasetMapping.objects.filter(dataset_id=OuterRef('pk'))
+        .values('dataset_id')
+        .annotate(count=Count('pk'))
+        .values('count')
+    )
+    if queryset is None:
+        queryset = Dataset.objects.all()
+    return queryset.annotate(
+        char_length=Sum('documents__char_length', default=0),
+        document_count=Count('documents'),
+        application_mapping_count=Subquery(links),
+    )
+
+
+def dataset_data(dataset, user=None, *, include_documents=False):
+    """序列化知识库，详情仅附加操作者有权维护的应用编号。"""
+    if not hasattr(dataset, 'document_count'):
+        dataset = annotated_datasets().get(pk=dataset.pk)
+    result = fields(dataset, 'name', 'desc', 'user_id', 'type', 'meta', 'char_length', 'document_count')
+    result['application_mapping_count'] = dataset.application_mapping_count or 0
+    if user:
+        linked = available_applications(dataset, user).filter(datasets=dataset)
+        result['application_id_list'] = [str(pk) for pk in linked.values_list('pk', flat=True)]
+    if include_documents:
+        result['document_list'] = [
+            document_data(item) for item in dataset.documents.annotate(paragraph_count=Count('paragraphs'))
+        ]
+    return result
+
+
+def document_data(document):
+    """返回文档的导入状态、长度及段落总数。"""
+    result = fields(document, 'name', 'dataset_id', 'char_length', 'status', 'is_active', 'type', 'meta')
+    result['paragraph_count'] = (
+        document.paragraph_count if hasattr(document, 'paragraph_count') else document.paragraphs.count()
+    )
+    return result
+
+
+def problem_data(problem):
+    """问题携带命中和反馈计数。"""
+    return fields(
+        problem, 'dataset_id', 'document_id', 'paragraph_id', 'content', 'hit_num', 'star_num', 'trample_num'
+    )
+
+
+def paragraph_data(paragraph):
+    """输出当前段落及其问题列表。"""
+    return {
+        **fields(
+            paragraph,
+            'dataset_id',
+            'document_id',
+            'title',
+            'content',
+            'status',
+            'is_active',
+            'hit_num',
+            'star_num',
+            'trample_num',
+        ),
+        'problem_list': [problem_data(problem) for problem in paragraph.problems.all()],
+    }
+
+
+def available_applications(dataset, user):
+    """只有能管理应用且应用所有者可使用该知识库时，才允许从知识库关联。"""
+    apps = visible(Application.objects.all(), user, 'APPLICATION', 'MANAGE')
+    owners = (
+        TeamMemberPermission.objects.filter(
+            target=dataset.pk, auth_target_type='DATASET', member__team_id=dataset.user_id
+        )
+        .filter(Q(manage=True) | Q(use=True))
+        .values('member__user_id')
+    )
+    return apps.filter(Q(user_id=dataset.user_id) | Q(user_id__in=owners))
+
+
+@transaction.atomic
+def create_dataset(data, user):
+    """一次性导入知识库及所有文档。"""
+    dataset = Dataset.objects.create(
+        name=data['name'], desc=data.get('desc', ''), user=user, created_by=user, updated_by=user
+    )
+    create_documents(dataset, data.get('documents', []), user)
+    return dataset
+
+
+@transaction.atomic
+def edit_dataset(dataset, data, user):
+    """更新知识库和可管理的关联，保留提交人不可见的关联。"""
+    dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
+    if dataset.type == Type.WEB and 'meta' in data and not data['meta'].get('source_url'):
+        raise ValidationError('Web 站点需要指定来源地址')
+    for key in ('name', 'desc', 'meta'):
+        if key in data:
+            setattr(dataset, key, data[key])
+    dataset.updated_by = user
+    dataset.save()
+    if 'application_id_list' in data:
+        requested = set(data['application_id_list'])
+        allowed = available_applications(dataset, user)
+        if allowed.filter(pk__in=requested).count() != len(requested):
+            raise ValidationError('应用不存在或无权建立关联')
+        links = ApplicationDatasetMapping.objects.filter(dataset=dataset, application__in=allowed)
+        links.exclude(application_id__in=requested).delete()
+        existing = set(links.values_list('application_id', flat=True))
+        ApplicationDatasetMapping.objects.bulk_create(
+            [
+                ApplicationDatasetMapping(dataset=dataset, application_id=pk, created_by=user, updated_by=user)
+                for pk in requested - existing
+            ]
+        )
+    return dataset
+
+
+@transaction.atomic
+def delete_dataset(dataset):
+    """删除知识库时同步清理按资源编号保存的共享权限。"""
+    TeamMemberPermission.objects.filter(target=dataset.pk, auth_target_type='DATASET').delete()
+    dataset.delete()
+
+
+def new_problem(paragraph, data, user):
+    """支持标注传入的问题字符串及文档导入传入的问题对象。"""
+    content = data if isinstance(data, str) else data['content']
+    if not 1 <= len(content.strip()) <= 256:
+        raise ValidationError('关联问题应包含 1 到 256 个字符')
+    return Problem(
+        paragraph=paragraph,
+        document_id=paragraph.document_id,
+        dataset_id=paragraph.dataset_id,
+        content=content.strip(),
+        created_by=user,
+        updated_by=user,
+    )
+
+
+def insert_paragraphs(document_rows, user):
+    """跨文档按批写入正文、问题和索引，限制同时驻留内存的向量数量。"""
+    paragraphs = []
+    for batch in batched(document_rows, 100):
+        current = []
+        problems = []
+        vectors = []
+        for document, row in batch:
+            paragraph = Paragraph(
+                dataset_id=document.dataset_id,
+                document=document,
+                title=row.get('title') or '',
+                content=row['content'],
+                is_active=row.get('is_active', True),
+                status=Status.SUCCESS,
+                created_by=user,
+                updated_by=user,
+            )
+            related = [new_problem(paragraph, item, user) for item in row.get('problem_list', [])]
+            current.append(paragraph)
+            problems.extend(related)
+            vectors.extend(index_rows(paragraph, related))
+        # UUID 已在内存分配，按外键依赖顺序写入，无需逐段取回主键。
+        Paragraph.objects.bulk_create(current)
+        Problem.objects.bulk_create(problems, batch_size=200)
+        Embedding.objects.bulk_create(vectors, batch_size=100)
+        paragraphs.extend(current)
+    return paragraphs
+
+
+def update_document(document, user):
+    """根据实际存储的正文重算字数，覆盖编辑、删除和空文档场景。"""
+    document.char_length = document.paragraphs.aggregate(total=Sum(Length('content'), default=0))['total']
+    document.status = Status.SUCCESS
+    document.updated_by = user
+    document.save(update_fields=['char_length', 'status', 'updated_at', 'updated_by'])
+    return document
+
+
+@transaction.atomic
+def create_documents(dataset, items, user=None, *, existing=None):
+    """统一导入多篇文档，网页替换时复用调用方在当前知识库内锁定的文档。"""
+    existing = existing or {}
+    documents = []
+    created = []
+    changed = []
+    now = timezone.now()
+    for data in items:
+        rows = data.get('paragraphs', [])
+        meta = data.get('meta') or {}
+        document = existing.get(meta.get('source_url'))
+        if document is None:
+            document = Document(
+                dataset=dataset, name=data['name'], type=data.get('type') or Type.BASE, created_by=user
+            )
+            created.append(document)
+        else:
+            # 保留人工修改的名称、启用状态及文档编号。
+            document.updated_at = now
+            changed.append(document)
+        document.meta = meta
+        document.updated_by = user
+        document.status = Status.SUCCESS
+        document.char_length = sum(len(row['content']) for row in rows)
+        document.paragraph_count = len(rows)
+        documents.append((document, rows))
+    if changed:
+        Paragraph.objects.filter(document__in=changed).delete()
+        Document.objects.bulk_update(changed, ['meta', 'char_length', 'status', 'updated_at', 'updated_by'])
+    Document.objects.bulk_create(created, batch_size=100)
+    insert_paragraphs(((document, row) for document, rows in documents for row in rows), user)
+    return [document for document, _ in documents]
+
+
+def create_document(dataset, data, user=None):
+    """单篇导入沿用批量写入流程和事务边界。"""
+    return create_documents(dataset, [data], user)[0]
+
+
+@transaction.atomic
+def replace_paragraphs(document, paragraphs, user=None):
+    """网页重新同步时保留文档标识，在一个事务内替换旧正文。"""
+    current = Document.objects.select_for_update().filter(pk=document.pk, dataset_id=document.dataset_id).first()
+    # 单篇下载期间可能已执行站点同步，不能再用旧选择器的结果覆盖新正文。
+    if current is None or current.meta != document.meta:
+        raise ValidationError('文档或同步配置已变更，请重新执行刷新')
+    current.paragraphs.all().delete()
+    insert_paragraphs(((current, row) for row in paragraphs), user)
+    return update_document(current, user)
+
+
+@transaction.atomic
+def refresh_document(document, user):
+    """手动重建文档全部索引，包括以往未完成索引的段落。"""
+    document = Document.objects.select_for_update().get(pk=document.pk)
+    # 和批量重建使用同样的加锁顺序，防止刷新期间并发新增关联问题。
+    reindex(document.paragraphs.select_for_update().order_by('pk'))
+    update_document(document, user)
+    return True
+
+
+@transaction.atomic
+def create_paragraph(document, data, user=None):
+    """追加段落及关联问题，按文档加锁防止并发覆盖字数。"""
+    document = Document.objects.select_for_update().get(pk=document.pk)
+    paragraph = insert_paragraphs([(document, data)], user)[0]
+    update_document(document, user)
+    return paragraph
+
+
+@transaction.atomic
+def delete_paragraph(paragraph, user):
+    """删除一段及其问题和向量，并更新文档长度。"""
+    document = Document.objects.select_for_update().get(pk=paragraph.document_id)
+    paragraph.delete()
+    update_document(document, user)
+
+
+def replace_problems(paragraph, items, user):
+    """先校验全部问题归属，再分别批量增删改，原位保留已有问题的计数。"""
+    current = {problem.pk: problem for problem in paragraph.problems.select_for_update()}
+    created = []
+    changed = []
+    now = timezone.now()
+    for item in items:
+        if isinstance(item, dict) and item.get('id'):
+            existing = current.pop(item['id'], None)
+            if existing is None:
+                raise ValidationError('问题编号重复或不属于当前段落')
+            if existing.content != item['content']:
+                existing.content = item['content']
+                existing.updated_by = user
+                existing.updated_at = now
+                changed.append(existing)
+        else:
+            created.append(new_problem(paragraph, item, user))
+    if current:
+        paragraph.problems.filter(pk__in=current).delete()
+    Problem.objects.bulk_update(changed, ['content', 'updated_by', 'updated_at'], batch_size=100)
+    Problem.objects.bulk_create(created, batch_size=200)
+
+
+@transaction.atomic
+def edit_paragraph(paragraph, data, user):
+    """只有显式传入问题列表才替换关联，单独停用段落时保留问题。"""
+    document = Document.objects.select_for_update().get(pk=paragraph.document_id)
+    paragraph = document.paragraphs.select_for_update().get(pk=paragraph.pk)
+    for field in ('title', 'content', 'is_active'):
+        if field in data:
+            setattr(paragraph, field, data[field] if data[field] is not None else '')
+    paragraph.updated_by = user
+    paragraph.save(update_fields=['title', 'content', 'is_active', 'updated_by', 'updated_at'])
+    if 'problem_list' in data:
+        replace_problems(paragraph, data['problem_list'], user)
+    if {'content', 'title', 'problem_list'} & data.keys():
+        reindex([paragraph])
+    update_document(document, user)
+    return paragraph
+
+
+@transaction.atomic
+def create_problem(paragraph, data, user):
+    """新增问题后同步更新段落检索索引。"""
+    paragraph = Paragraph.objects.select_for_update().get(pk=paragraph.pk)
+    problem = new_problem(paragraph, data, user)
+    problem.save()
+    reindex([paragraph])
+    return problem

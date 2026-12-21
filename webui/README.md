@@ -11,3 +11,5 @@ cd webui
 npm ci
 npm run dev
 ```
+
+`npm run build` 执行类型检查并生成 `dist`，部署时由 Nginx 反向代理/静态托管提供访问。

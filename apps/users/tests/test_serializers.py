@@ -68,6 +68,7 @@ class RegisterSerializerTests(TestCase):
         self.assertFalse(user.is_superuser)
         self.assertFalse(user.user_permissions.exists())
         self.assertEqual(user.groups.get().name, 'USER')
+        self.assertEqual(user.team.name, f'{user.username}的团队')
 
     def test_failed_membership_write_rolls_back_and_allows_retry(self):
         """组关系写入后失败时，账户和成员关系同时回滚，原验证码仍可重试。"""

@@ -6,7 +6,7 @@ set -euo pipefail
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 export DJANGO_SETTINGS_MODULE="${DJANGO_SETTINGS_MODULE:-settings.production}"
 
-# 三个步骤共用一个 Python 环境，兼容 Linux、macOS 和 Windows Git Bash。
+# 所有进程共用一个 Python 环境，兼容 Linux、macOS 和 Windows Git Bash。
 if [[ -z "${PYTHON_BIN:-}" ]]; then
     if [[ -x .venv/bin/python ]]; then
         PYTHON_BIN=.venv/bin/python
@@ -25,6 +25,21 @@ if [[ -n "${LOG_LEVEL:-}" ]]; then
     export LOG_LEVEL
 fi
 log_level=$(printf '%s' "${LOG_LEVEL:-INFO}" | tr '[:upper:]' '[:lower:]')
+
+# Worker 和 Beat 作为独立服务运行，避免每个 Web 实例都创建定时任务。
+case "${1:-web}" in
+    worker)
+        exec "$PYTHON_BIN" -m celery -A tinykb worker --pool=solo --loglevel="$log_level"
+        ;;
+    beat)
+        exec "$PYTHON_BIN" -m celery -A tinykb beat --loglevel="$log_level"
+        ;;
+    web) ;;
+    *)
+        echo "用法: bash bin/start.sh [web|worker|beat]" >&2
+        exit 2
+        ;;
+esac
 
 echo "应用 Django 数据库迁移"
 "$PYTHON_BIN" manage.py migrate --noinput

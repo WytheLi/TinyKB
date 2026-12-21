@@ -1,0 +1,190 @@
+import { expect, test } from '@playwright/test'
+import type { Page } from '@playwright/test'
+
+const app = {
+  id: 'assistant', name: '产品助手', desc: '示例应用', prologue: '欢迎提问',
+  example: ['怎么导入文档？'], dataset_id_list: ['knowledge'], multiple_rounds_dialogue: true
+}
+const dataset = { id: 'knowledge', name: '产品知识库' }
+const turn = { id: 'record', problem_text: '怎么导入文档？', answer_text: '选择上传文档', vote_status: '-1' }
+const paragraph = {
+  id: 'paragraph', title: '导入说明', content: '选择上传文档', similarity: 0.87,
+  document_id: 'guide', dataset_id: 'knowledge', dataset_name: '产品知识库', document_name: '指南'
+}
+
+/** 模拟互相隔离的后台令牌和访客凭证，并记录实际 HTTP 调用。 */
+async function workspace(page: Page) {
+  const calls: { path: string; method: string; body: unknown; auth: string }[] = []
+  await page.addInitScript(() => localStorage.setItem('tinykb.token', 'management'))
+  await page.route(url => url.pathname.startsWith('/api/'), async route => {
+    const request = route.request()
+    const url = new URL(request.url())
+    const path = url.pathname.substring(4)
+    const method = request.method()
+    const body = request.postDataJSON()
+    calls.push({ path: path + url.search, method, body, auth: request.headers().authorization })
+    if (path === '/application/chat_message/chat') {
+      const chunks = [
+        { id: 'record', content: '请选择', is_end: false },
+        { id: 'record', content: '**上传文档**', is_end: true }
+      ]
+      return route.fulfill({
+        contentType: 'text/event-stream',
+        body: chunks.map(chunk => 'data: ' + JSON.stringify(chunk) + '\r\n\r\n').join('')
+      })
+    }
+    const responses: Record<string, unknown> = {
+      '/user': { id: 1, username: 'tester', email: 'test@example.org' },
+      '/application/1/20': { records: [app], total: 1, current: 1, size: 20 },
+      '/application/assistant': app,
+      '/application/assistant/list_dataset': [dataset],
+      '/application/assistant/access_token': { access_token: 'shared', is_active: true },
+      '/application/assistant/api_key': [{ id: 'key', secret_key: 'sample-key', is_active: true }],
+      '/application/authentication': 'visitor',
+      '/application/profile': app,
+      '/application/chat/open': 'chat',
+      '/application/assistant/chat/open': 'chat',
+      '/application/assistant/chat/1/20': {
+        records: [{ id: 'chat', abstract: '导入指南', chat_record_count: 1, mark_sum: 0 }], total: 1, current: 1, size: 20
+      },
+      '/application/assistant/chat/chat/chat_record/1/20': { records: [turn], total: 1, current: 1, size: 20 },
+      '/application/assistant/chat/chat/chat_record/record/dataset/knowledge/document_id/guide/improve': {
+        ...turn, improve_paragraph_id_list: [paragraph.id]
+      },
+      '/application/assistant/chat/chat/chat_record/record/improve': [paragraph],
+      '/application/assistant/hit_test': [paragraph],
+      '/dataset/knowledge/hit_test': [paragraph],
+      '/dataset': [dataset],
+      '/dataset/knowledge/document': [{ id: 'guide', name: '指南' }],
+      '/dataset/knowledge/document/guide/paragraph/paragraph/problem': [],
+      '/model': [{ id: 'model', name: '对话模型', provider: '服务商', is_active: true }]
+    }
+    await route.fulfill({ json: { code: 200, data: responses[path] ?? true, message: 'success' } })
+  })
+  return calls
+}
+
+test('创建应用前可用选择的知识库调试，保存后返回列表', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/application/create')
+  await page.getByPlaceholder('请输入应用名称').fill(app.name)
+  await page.getByRole('button', { name: '添加关联知识库' }).click()
+  await page.getByText(dataset.name, { exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: /确\s*定/ }).click()
+  await page.getByPlaceholder('请输入问题').fill('如何上传？')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.locator('.answer strong')).toHaveText('上传文档')
+  expect(calls.find(c => c.path === '/application/chat/open')?.body).toMatchObject({ dataset_id_list: ['knowledge'] })
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page).toHaveURL('/application')
+  expect(calls.find(c => c.path === '/application')?.body).toMatchObject({ name: app.name, dataset_id_list: ['knowledge'] })
+  await page.getByRole('link', { name: /产品助手/ }).click()
+  await page.getByRole('button', { name: 'API Key' }).click()
+  await expect(page.getByText('sample-key')).toBeVisible()
+})
+
+test('修改应用名称不会丢失第三条及后续提问示例', async ({ page }) => {
+  const calls = await workspace(page)
+  const example = ['如何上传？', '如何搜索？', '如何分享？']
+  await page.route('**/api/application/assistant', route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { code: 200, data: { ...app, example } } })
+    : route.fallback())
+  await page.goto('/application/assistant/setting')
+  const name = page.getByPlaceholder('请输入应用名称')
+  await expect(name).toHaveValue(app.name)
+  await name.fill('产品助手新版')
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByText('保存成功')).toBeVisible()
+  expect(calls.find(c => c.method === 'PUT')?.body).toMatchObject({ name: '产品助手新版', example })
+})
+
+test('滚动加载时数据减少，服务端返回末页后列表不会重复', async ({ page }) => {
+  await workspace(page)
+  const records = Array.from({ length: 20 }, (_, i) => ({ ...app, id: String(i), name: '助手' + i }))
+  await page.route('**/api/application/*/20', route => {
+    const first = route.request().url().endsWith('/1/20')
+    const data = { current: 1, size: 20, total: first ? 21 : 19, records: first ? records : records.slice(0, 19) }
+    return route.fulfill({ json: { code: 200, data, message: 'success' } })
+  })
+  await page.goto('/application')
+  await expect(page.getByRole('article')).toHaveCount(20)
+  await page.getByRole('button', { name: '加载更多' }).scrollIntoViewIfNeeded()
+  await expect(page.getByRole('article')).toHaveCount(19)
+  await expect(page.getByText('助手19', { exact: true })).toHaveCount(0)
+})
+
+test('公开会话使用访客令牌，合并流式回答，支持投票和撤销', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/chat/shared')
+  await page.getByRole('button', { name: app.example[0] }).click()
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.locator('.answer')).toHaveText('请选择上传文档')
+  await page.getByTitle('赞同', { exact: true }).click()
+  await page.getByTitle('取消赞同').click()
+  await expect(page.getByTitle('赞同', { exact: true })).toBeVisible()
+  expect(calls[0]).toMatchObject({ path: '/application/authentication', body: { access_token: 'shared' } })
+  expect(calls.slice(1).every(c => c.auth === 'JWT visitor')).toBe(true)
+  expect(calls.filter(c => c.path.endsWith('/vote')).map(c => c.body)).toEqual([{ vote_status: '0' }, { vote_status: '-1' }])
+})
+
+test('重新生成成功后，先前中断且未保存的回答不能投票', async ({ page }) => {
+  await workspace(page)
+  await page.route('**/api/application/chat_message/chat', route => route.fulfill({
+    contentType: 'text/event-stream',
+    body: 'data: {"id":"partial","content":"未完成"}\n\ndata: {"id":"partial","error":"流中断","is_end":true}\n\n'
+  }), { times: 1 })
+  await page.goto('/chat/shared')
+  await page.getByPlaceholder('请输入问题').fill('如何导入？')
+  await page.getByRole('button', { name: '发送' }).click()
+  const first = page.getByRole('article').first()
+  await expect(first.getByText('回答未完成')).toBeVisible()
+  await first.getByTitle('重新生成').click()
+  await expect(page.getByRole('article').nth(1).getByTitle('赞同', { exact: true })).toBeVisible()
+  await expect(first.getByTitle('赞同', { exact: true })).toHaveCount(0)
+  await expect(first.getByText('回答未完成')).toBeVisible()
+})
+
+test('应用和知识库命中测试提交相似度并能查看分段', async ({ page }) => {
+  const calls = await workspace(page)
+  for (const path of ['/application/assistant', '/dataset/knowledge']) {
+    await page.goto(path + '/hit-test')
+    await page.getByPlaceholder('输入问题，测试匹配的知识库分段').fill('上传')
+    await page.getByRole('button', { name: /测试$/ }).click()
+    await page.getByText('87.00%').click()
+    await expect(page.getByRole('dialog')).toBeVisible()
+    const call = calls.find(c => c.path.startsWith(path + '/hit_test?'))
+    expect(call?.path).toContain('similarity=0.6')
+    expect(call?.path).toContain('top_number=5')
+  }
+})
+
+test('从日志选择问答并将改进内容保存至指定知识库文档', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/application/assistant/log')
+  // 点击摘要以外的单元格同样会打开对话。
+  await page.getByRole('row').filter({ hasText: '导入指南' }).getByRole('cell', { name: '1', exact: true }).click()
+  await page.getByRole('button', { name: '修改内容' }).click()
+  await page.getByPlaceholder('请输入内容').fill('更新后的内容')
+  // Ant Design 的占位文字不接收指针事件，点击实际的两个下拉框。
+  const fields = page.locator('.ant-modal').getByRole('combobox')
+  await fields.nth(0).click()
+  await page.getByTitle('产品知识库', { exact: true }).click()
+  await fields.nth(1).click()
+  await page.getByTitle('指南', { exact: true }).click()
+  // 保存期间其他人发起新会话，正在操作的会话会移至第二行。
+  await page.route('**/api/application/assistant/chat/1/20*', route => route.fulfill({
+    json: { code: 200, data: { total: 2, current: 1, size: 20, records: [
+      { id: 'new', abstract: '新会话' }, { id: 'chat', abstract: '导入指南', mark_sum: 1 }
+    ] } }
+  }))
+  await page.getByRole('button', { name: '保存', exact: true }).click()
+  await expect(page.getByText('保存成功')).toBeVisible()
+  expect(calls.find(c => c.path.endsWith('/improve'))).toMatchObject({
+    method: 'PUT', path: '/application/assistant/chat/chat/chat_record/record/dataset/knowledge/document_id/guide/improve',
+    body: { content: '更新后的内容' }
+  })
+  await expect(page.getByText('新会话', { exact: true })).toBeVisible()
+  await page.getByRole('button', { name: '修改标注' }).click()
+  await expect.poll(() => calls.find(c => c.method === 'GET' && c.path.endsWith('/improve'))?.path)
+    .toBe('/application/assistant/chat/chat/chat_record/record/improve')
+})

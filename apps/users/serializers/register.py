@@ -6,6 +6,7 @@ from django.db import router
 from django.db import transaction
 from rest_framework import serializers
 
+from apps.setting.team import team_for
 from apps.users.fields import normalize_email
 from apps.users.models import User
 from apps.users.verification import REGISTER
@@ -58,6 +59,8 @@ class RegisterSerializer(PasswordInputSerializer):
                     # 只传入注册必需字段，禁止客户端指定后台权限和角色。
                     user = users.create_user(username=username, email=email, password=validated_data['password'])
                     user.groups.add(group)
+                    # 团队与账户一起提交，避免留下缺少所有者的资源。
+                    team_for(user)
             except Group.DoesNotExist as exc:
                 raise AppApiException(503, '默认角色组未配置，请联系管理员', 503) from exc
             except IntegrityError:

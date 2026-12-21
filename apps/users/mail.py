@@ -1,11 +1,15 @@
 """账户邮件模板与投递异常处理。"""
 
+import logging
+
 from django.conf import settings
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 
 from core.exceptions import AppApiException
 from core.stat_code import StatCode
+
+logger = logging.getLogger(__name__)
 
 
 def send_verification_email(email, action, code):
@@ -23,4 +27,7 @@ def send_verification_email(email, action, code):
         if not sent:
             raise OSError('邮件未发送')
     except (OSError, ValueError) as exc:
+        # 仅记录错误分类和 SMTP 状态，不记录邮箱、验证码或服务商响应正文。
+        code = getattr(exc, 'smtp_code', None)
+        logger.error('验证码投递失败 %s smtp_code=%s', type(exc).__name__, code if isinstance(code, int) else '-')
         raise AppApiException(StatCode.EMAIL_SEND_ERROR, '邮件发送失败，请稍后重试', 503) from exc

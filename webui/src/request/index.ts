@@ -66,12 +66,13 @@ function apiUrl(path: string, params?: Query) {
 function send(path: string, config: RequestOptions, accept = 'application/json') {
   const { method = 'GET', token, data, params } = config
   const headers = new Headers({ Accept: accept })
-  if (data !== undefined) headers.set('Content-Type', 'application/json')
+  // FormData 的 Content-Type 和 boundary 由浏览器自动生成。
+  if (data !== undefined && !(data instanceof FormData)) headers.set('Content-Type', 'application/json')
   if (token) headers.set('Authorization', (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + token)
   return fetch(apiUrl(path, params), {
     method,
     headers,
-    body: JSON.stringify(data),
+    body: data instanceof FormData ? data : JSON.stringify(data),
     mode: 'same-origin',
     credentials: 'omit',
     signal: AbortSignal.timeout(60_000)

@@ -1,0 +1,240 @@
+"""管理应用、分享链接、集成密钥及应用知识库。"""
+
+from django.db import transaction
+from django.shortcuts import get_object_or_404
+from drf_spectacular.utils import extend_schema
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.views import APIView
+
+from apps.common.views import PublicView
+from apps.dataset.services import annotated_datasets
+from apps.dataset.services import dataset_data
+from apps.embedding.services import search
+from core.pagination import page
+from core.permissions import WorkspacePermission
+from core.response import StandardResponse
+from core.serializers import validated
+from core.swagger_schema import ACTION_RESPONSES
+from core.swagger_schema import PAGE_PARAMETERS
+from core.swagger_schema import TEXT_RESPONSES
+
+from . import schema
+from .authentication import ApplicationAuth
+from .authentication import ApplicationAuthentication
+from .authentication import ChatPermission
+from .authentication import application_for
+from .authentication import exchange_access_token
+from .models import ApplicationAccessToken
+from .models import ApplicationApiKey
+from .models import new_access_token
+from .serializers import ApplicationInput
+from .serializers import ApplicationQuery
+from .serializers import ApplicationSerializer
+from .serializers import ExchangeInput
+from .serializers import HitInput
+from .serializers import KeyInput
+from .serializers import KeySerializer
+from .serializers import LinkInput
+from .serializers import LinkSerializer
+from .serializers import ProfileSerializer
+from .services import application_detail
+from .services import application_list
+from .services import available_datasets
+from .services import delete_application
+from .services import save_application
+
+
+def serialized_list(queryset, serializer, current_page=None, page_size=None):
+    """使用同一份序列化配置输出列表或一页数据。"""
+    if current_page is None:
+        return StandardResponse(data=serializer(queryset, many=True).data)
+    return StandardResponse(data=page(queryset, current_page, page_size, lambda item: serializer(item).data))
+
+
+class ManagementView(APIView):
+    """管理请求必须由工作区成员通过用户 JWT 发起。"""
+
+    permission_classes = [WorkspacePermission]
+
+
+class InvocationView(APIView):
+    """应用调用入口还支持应用密钥或分享链接兑换的令牌。"""
+
+    authentication_classes = [ApplicationAuthentication]
+    permission_classes = [ChatPermission]
+
+
+class Applications(ManagementView):
+    """当前工作区中用户可使用的应用。"""
+
+    @extend_schema(
+        operation_id='application_list',
+        tags=['应用'],
+        summary='应用列表',
+        parameters=[ApplicationQuery],
+        responses=schema.APPLICATIONS,
+    )
+    def get(self, request):
+        """按名称、描述筛选应用。"""
+        filters = validated(ApplicationQuery, request.query_params)
+        return serialized_list(application_list(request.user, filters), ApplicationSerializer)
+
+    @extend_schema(tags=['应用'], summary='创建应用', request=ApplicationInput, responses=ACTION_RESPONSES)
+    def post(self, request):
+        """同时创建公开链接与知识库关联。"""
+        save_application(request.user, validated(ApplicationInput, request.data))
+        return StandardResponse(data=True)
+
+
+class ApplicationPage(ManagementView):
+    """分页查询可使用的应用。"""
+
+    @extend_schema(
+        operation_id='application_page',
+        tags=['应用'],
+        summary='分页查询应用',
+        parameters=[ApplicationQuery, *PAGE_PARAMETERS],
+        responses=schema.APPLICATION_PAGE,
+    )
+    def get(self, request, current_page, page_size):
+        """只序列化本页的数据。"""
+        filters = validated(ApplicationQuery, request.query_params)
+        return serialized_list(application_list(request.user, filters), ApplicationSerializer, current_page, page_size)
+
+
+class Detail(InvocationView):
+    """单个应用配置。"""
+
+    @extend_schema(tags=['应用'], summary='应用详情', responses=schema.DETAIL)
+    def get(self, request, application_id):
+        """只展示当前操作者可关联的知识库。"""
+        application = application_for(request, application_id)
+        return StandardResponse(data=ApplicationSerializer(application_detail(application, request.user)).data)
+
+    @extend_schema(tags=['应用'], summary='更新应用', request=ApplicationInput(partial=True), responses=schema.DETAIL)
+    def put(self, request, application_id):
+        """只更新本次明确提交的字段。"""
+        application = application_for(request, application_id, 'MANAGE')
+        data = validated(ApplicationInput, request.data, partial=True)
+        application = save_application(request.user, data, application)
+        return StandardResponse(data=ApplicationSerializer(application_detail(application, request.user)).data)
+
+    @extend_schema(tags=['应用'], summary='删除应用', responses=ACTION_RESPONSES)
+    def delete(self, request, application_id):
+        """删除关联日志和访问设置，保留知识库内容。"""
+        delete_application(application_for(request, application_id, 'MANAGE'))
+        return StandardResponse(data=True)
+
+
+class AvailableDatasets(ManagementView):
+    """应用编辑可使用的数据源。"""
+
+    @extend_schema(tags=['应用'], summary='列出可关联知识库', responses=schema.RELATED)
+    def get(self, request, application_id):
+        """取操作者和应用所有者可见知识库的交集。"""
+        app = application_for(request, application_id)
+        # 先限定授权范围，再一次聚合文档数量、字数和应用关联数量。
+        datasets = annotated_datasets(available_datasets(request.user, app.user))
+        return StandardResponse(data=[dataset_data(item) for item in datasets])
+
+
+class HitTest(InvocationView):
+    """对应用已关联的知识库执行检索测试。"""
+
+    @extend_schema(tags=['应用'], summary='应用命中测试', parameters=[HitInput], responses=schema.RELATED)
+    def get(self, request, application_id):
+        """不向没有授权的知识库发送检索请求。"""
+        app = application_for(request, application_id)
+        query = validated(HitInput, request.query_params)
+        ids = available_datasets(app.user, app.user).filter(applications=app).values_list('pk', flat=True)
+        hits = search(list(ids), query['query_text'], query['top_number'], query['similarity']) if ids else []
+        return StandardResponse(data=hits)
+
+
+class Keys(ManagementView):
+    """应用管理员个人签发的集成密钥。"""
+
+    @extend_schema(tags=['应用密钥'], summary='获取密钥列表', responses=schema.KEYS)
+    def get(self, request, application_id):
+        """只列出当前管理员创建的密钥。"""
+        app = application_for(request, application_id, 'MANAGE')
+        keys = ApplicationApiKey.objects.filter(application=app, user=request.user)
+        return serialized_list(keys, KeySerializer)
+
+    @extend_schema(tags=['应用密钥'], summary='新建密钥', request=None, responses=schema.KEY)
+    def post(self, request, application_id):
+        """服务端生成随机密钥。"""
+        app = application_for(request, application_id, 'MANAGE')
+        key = ApplicationApiKey.objects.create(application=app, user=request.user, created_by=request.user)
+        return StandardResponse(data=KeySerializer(key).data)
+
+
+class KeyDetail(ManagementView):
+    """管理已有密钥。"""
+
+    def get_key(self, request, application_id, api_key_id):
+        """同时约束应用、签发人和目标密钥。"""
+        app = application_for(request, application_id, 'MANAGE')
+        return get_object_or_404(ApplicationApiKey, pk=api_key_id, application=app, user=request.user)
+
+    @extend_schema(tags=['应用密钥'], summary='启停密钥', request=KeyInput, responses=schema.KEY)
+    def put(self, request, application_id, api_key_id):
+        """状态变更对后续请求立即生效。"""
+        key = self.get_key(request, application_id, api_key_id)
+        key.is_active = validated(KeyInput, request.data)['is_active']
+        key.updated_by = request.user
+        key.save(update_fields=['is_active', 'updated_at', 'updated_by'])
+        return StandardResponse(data=KeySerializer(key).data)
+
+    @extend_schema(tags=['应用密钥'], summary='删除密钥', responses=ACTION_RESPONSES)
+    def delete(self, request, application_id, api_key_id):
+        """删除指定密钥。"""
+        self.get_key(request, application_id, api_key_id).delete()
+        return StandardResponse(data=True)
+
+
+class AccessLink(ManagementView):
+    """每个正式应用具有独立的公开访问设置。"""
+
+    @extend_schema(tags=['应用分享'], summary='获取公开链接', responses=schema.LINK)
+    def get(self, request, application_id):
+        """兼容旧应用缺失公开访问设置的情况。"""
+        app = application_for(request, application_id)
+        link, _ = ApplicationAccessToken.objects.get_or_create(application=app)
+        return StandardResponse(data=LinkSerializer(link).data)
+
+    @extend_schema(tags=['应用分享'], summary='更新公开链接', request=LinkInput, responses=schema.LINK)
+    @transaction.atomic
+    def put(self, request, application_id):
+        """管理员可关闭、重新开启或重新生成公开链接。"""
+        app = application_for(request, application_id, 'MANAGE')
+        data = validated(LinkInput, request.data)
+        link, _ = ApplicationAccessToken.objects.select_for_update().get_or_create(application=app)
+        if data['access_token_reset']:
+            link.access_token = new_access_token()
+        link.is_active = data.get('is_active', link.is_active)
+        link.updated_by = request.user
+        link.save()
+        return StandardResponse(data=LinkSerializer(link).data)
+
+
+class Exchange(PublicView):
+    """公开访问入口。"""
+
+    @extend_schema(tags=['应用分享'], summary='兑换访客凭证', request=ExchangeInput, responses=TEXT_RESPONSES, auth=[])
+    def post(self, request):
+        """链接本身不能直接用作会话凭证。"""
+        data = validated(ExchangeInput, request.data)
+        return StandardResponse(data=exchange_access_token(data['access_token']))
+
+
+class Profile(InvocationView):
+    """应用访客读取聊天页资料。"""
+
+    @extend_schema(tags=['应用分享'], summary='获取聊天页资料', responses=schema.PROFILE)
+    def get(self, request):
+        """从凭证中取得应用标识，禁止客户端另行指定。"""
+        if not isinstance(request.auth, ApplicationAuth):
+            raise PermissionDenied('请使用应用访问凭证')
+        app = application_for(request, request.auth.application_id)
+        return StandardResponse(data=ProfileSerializer(app).data)

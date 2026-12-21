@@ -18,11 +18,33 @@ if [ ! -e .env ]; then
 fi
 ```
 
-### 4. 启动开发服务
+### 3. 启动开发服务
 
 ```bash
 uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development --noreload
 ```
+
+迁移仅创建目录表。首次部署或增加供应商时，手动运行 [供应商初始化脚本](scripts/init_model_providers.py)。脚本只补登记缺失的供应商，保留已有启用状态和排序。后续接入新供应商时在脚本中追加条目并实现调用适配器。
+
+### 4. 每 30 分钟同步供应商模型目录
+
+| 接入状态 | 供应商 |
+| --- | --- |
+| 已接入云服务 | Azure OpenAI、百度千帆 |
+| 规划中的云服务 | DeepSeek、通义千问 Qwen、GLM、月之暗面（Kimi）、Anthropic、OpenAI |
+| 规划中的本地部署 | Ollama、vLLM |
+
+**使用 uv 直接启动 Celery**
+
+```bash
+# 终端一
+DJANGO_SETTINGS_MODULE=settings.development uv run celery -A tinykb worker --pool=solo --loglevel=INFO
+
+# 终端二
+DJANGO_SETTINGS_MODULE=settings.development uv run celery -A tinykb beat --loglevel=INFO
+```
+
+生产环境使用 `settings.production` 完成建表和手动初始化，随后分别运行 `bash bin/start.sh worker` 和 `bash bin/start.sh beat`。两个脚本分支默认加载生产配置。
 
 ### 5. 模型变更和独立管理命令
 

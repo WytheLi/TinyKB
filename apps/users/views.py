@@ -3,10 +3,8 @@
 from drf_spectacular.utils import extend_schema
 from rest_framework.views import APIView
 
-from core.swagger_schema import ACTION_RESPONSES
-from core.swagger_schema import TEXT_RESPONSES
-from core.swagger_schema import ErrorResponse
 from apps.common.views import PublicView
+from apps.users.schema import DirectoryResponse
 from apps.users.schema import ProfileResponse
 from apps.users.serializers import CheckCodeSerializer
 from apps.users.serializers import LoginSerializer
@@ -15,11 +13,16 @@ from apps.users.serializers import RegisterSerializer
 from apps.users.serializers import RePasswordSerializer
 from apps.users.serializers import SendEmailSerializer
 from apps.users.serializers import UserSerializer
+from apps.users.serializers.directory import DirectoryQuery
 from apps.users.verification import RESET_PASSWORD
 from apps.users.verification import EmailVerification
 from core.authentication import issue_token
 from core.permissions import ProfilePermission
+from core.permissions import WorkspacePermission
 from core.response import StandardResponse
+from core.swagger_schema import ACTION_RESPONSES
+from core.swagger_schema import TEXT_RESPONSES
+from core.swagger_schema import ErrorResponse
 
 
 class Login(PublicView):
@@ -55,6 +58,24 @@ class User(APIView):
     def get(self, request):
         """只读取经 JWT 验证的账户。"""
         return StandardResponse(data=UserSerializer(request.user).data)
+
+
+class Directory(APIView):
+    """根据完整用户名或邮箱查找可邀请账户。"""
+
+    permission_classes = [WorkspacePermission]
+
+    @extend_schema(
+        tags=['用户'],
+        summary='查找用户',
+        parameters=[DirectoryQuery],
+        responses={200: DirectoryResponse, 'default': ErrorResponse},
+    )
+    def get(self, request):
+        """只返回邀请所需的基本信息。"""
+        query = DirectoryQuery(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        return StandardResponse(data=UserSerializer(query.matches(), many=True).data)
 
 
 class Register(PublicView):
