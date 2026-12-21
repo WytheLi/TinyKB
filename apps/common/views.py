@@ -40,4 +40,10 @@ def webui(request):
         index = settings.WEBUI_DIST / 'index.html'
     if not index.is_file():
         raise Http404('请先在 webui 目录执行 npm run build')
-    return FileResponse(index.open('rb'), content_type='text/html; charset=utf-8')
+    response = FileResponse(index.open('rb'), content_type='text/html; charset=utf-8')
+    if request.resolver_match.url_name == 'embedded_chat':
+        # 分享链接可按应用限制允许嵌入的站点，其他页面保持默认拒绝嵌入。
+        from apps.application.authentication import apply_embedding_policy
+
+        return apply_embedding_policy(request, response)
+    return response

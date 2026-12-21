@@ -222,6 +222,19 @@ class ModelTests(SettingsCase):
             self.assertEqual(self.client.put(url, pending, format='json').status_code, 409)
             self.assertFalse(Model.objects.filter(pk=model.pk).exists())
 
+    def test_delete_model_in_use(self):
+        """已绑定应用的模型不可直接删除，更换绑定后可删除。"""
+        self.client.post('/api/model', self.payload, format='json')
+        model = Model.objects.get()
+        application = Application.objects.create(user=self.owner, model=model, name='客服')
+        url = f'/api/model/{model.pk}'
+        self.assertEqual(self.client.delete(url).status_code, 400)
+        application.refresh_from_db()
+        self.assertEqual(application.model_id, model.pk)
+        application.model = None
+        application.save(update_fields=['model'])
+        self.assertEqual(self.client.delete(url).status_code, 200)
+
     def test_provider_forms_and_validation(self):
         """表单字段与供应商一致，未登记的操作、错误域名不能提交。"""
         params = {'provider': providers.WENXIN, 'model_type': 'LLM', 'model_name': 'ernie-5.1'}
@@ -319,6 +332,7 @@ class ModelTests(SettingsCase):
                 '/v2/chat/completions',
                 {'messages': messages, 'stream': True, 'model': 'glm-5.4'},
                 {'Authorization': 'Bearer test-key'},
+                local_http=False,
             )
             post.return_value.__enter__.return_value = BytesIO(
                 b'data: {"choices":[{"delta":{"content":"ok"}}]}\n\ndata: [DONE]\n'

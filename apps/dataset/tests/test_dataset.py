@@ -97,8 +97,12 @@ class DatasetTests(APITestCase):
             self.assertEqual(self.client.post(url, params, format='multipart').status_code, 400)
         small = SimpleUploadedFile('a.txt', b'example')
         oversized = SimpleUploadedFile('b.txt', b'example')
-        # 直接校验上传对象，避免测试分配超过 10 MB 的正文。
-        oversized.size = 10 * 1024 * 1024 + 1
+        # 只模拟元数据，避免实际分配 100 MB 正文。
+        oversized.size = 100 * 1024 * 1024
+        self.assertTrue(SplitInput(data={'file': [oversized]}).is_valid())
+        self.assertTrue(SplitInput(data={'file': [small] * 50}).is_valid())
+        self.assertFalse(SplitInput(data={'file': [small] * 51}).is_valid())
+        oversized.size += 1
         serializer = SplitInput(data={'file': [small, oversized]})
         self.assertFalse(serializer.is_valid())
         self.assertIn('file', serializer.errors)
@@ -178,6 +182,39 @@ class DatasetTests(APITestCase):
         self.assertEqual(len(self.data(self.client.get(self.docs))), 2)
         self.data(self.client.delete(self.docs + '/' + documents[0]['id']))
         self.assertFalse(Embedding.objects.exists())
+
+    @patch('apps.dataset.web.request_page')
+    def test_background_jobs(self, request_page):
+        """真实 Celery eager 消息序列化、结果轮询、隔离和失败回传。"""
+        request_page.return_value = (None, '<main>网页正文</main>')
+        payload = {'name': '后台导入', 'url': 'https://docs.example.org/', 'desc': '站点文档', 'async': True}
+
+        def submit(action, url, data):
+            """提交后通过轮询地址获取结果，避免在接口请求中直接等待 worker。"""
+            task_id = self.data(action(url, data, format='json'))['task_id']
+            return f'{ROOT}/tasks/{task_id}'
+
+        status = submit(self.client.post, ROOT + '/web', payload)
+        created = self.data(self.client.get(status))['result']
+        self.client.force_authenticate(user=self.member)
+        self.assertEqual(self.client.get(status).status_code, 404)
+        self.client.force_authenticate(user=self.owner)
+        url = ROOT + '/' + created['id']
+        docs = url + '/document'
+        new = submit(self.client.post, docs + '/web?async=true', {'source_url_list': [payload['url'] + 'more']})
+        document_id = self.data(self.client.get(new))['result'][0]['id']
+        for path, body in [
+            (docs + '/' + document_id + '/refresh?async=true', {}),
+            (docs + '/_bach?async=true', {'id_list': [document_id]}),
+            (url + '/sync_web?sync_type=replace&async=true', {}),
+        ]:
+            status = submit(self.client.put, path, body)
+            self.assertEqual(self.data(self.client.get(status)), {'status': 'success', 'result': True})
+        request_page.return_value = (None, '')
+        status = submit(self.client.post, ROOT + '/web', payload)
+        self.assertEqual(self.data(self.client.get(status))['status'], 'failed')
+        self.assertEqual(Dataset.objects.filter(name=payload['name']).count(), 1)
+        self.assertEqual(self.client.put(url + '/sync_web?sync_type=replace&async=bad').status_code, 400)
 
     @patch('apps.dataset.web.request_page')
     def test_web_api_and_refresh(self, request_page):

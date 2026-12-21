@@ -52,7 +52,8 @@ class VerificationTests(APITestCase):
         """保留验证码前导零，反复错误后使原验证码失效。"""
         verification = EmailVerification(self.email, REGISTER)
         # 账户资格由请求序列化器判断，验证码签发本身无需访问用户表。
-        with self.assertNumQueries(0), patch('apps.users.verification.secrets.randbelow', return_value=123):
+        # 读取全站邮件配置一次，验证码本身仍只存储在 Redis 中。
+        with self.assertNumQueries(1), patch('apps.users.verification.secrets.randbelow', return_value=123):
             verification.send()
         self.assertIn('000123', mail.outbox[-1].body)
         self.assertGreater(verification.cache.ttl(verification.key), 0)

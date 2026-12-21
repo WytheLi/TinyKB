@@ -6,6 +6,9 @@ from time import monotonic
 import regex
 from rest_framework.exceptions import ValidationError
 
+from .formats import read_file
+from .models import Image
+
 PATTERNS = [
     {'key': '#', 'value': '^# .*'},
     {'key': '##', 'value': '(?<!#)## (?!#).*'},
@@ -53,8 +56,10 @@ def split_text(text, filename='page.md', patterns=None, with_filter=True, limit=
     text = text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
     limit = min(4096, max(50, limit or 4096))
     if not patterns:
-        if filename.lower().endswith(('.md', '.markdown')):
+        if filename.lower().endswith(('.md', '.markdown', '.docx', '.doc', '.pdf', '.txt')):
             patterns = ['^' + '#' * level + r'[ \t]+.*' for level in range(1, 7)]
+            if filename.lower().endswith(('.txt', '.pdf')):
+                patterns.append(r'\n{2,}')
         else:
             patterns = [r'\n{2,}']
     result = []
@@ -106,12 +111,11 @@ def split_text(text, filename='page.md', patterns=None, with_filter=True, limit=
     return result
 
 
-def split_file(upload, **options):
-    """原始接口以文件名和分段列表返回文本文件预览。"""
-    try:
-        content = upload.read().decode('utf-8-sig')
-    except UnicodeDecodeError:
-        return {'name': upload.name, 'content': []}
-    if '\x00' in content:
-        return {'name': upload.name, 'content': []}
-    return {'name': upload.name, 'content': split_text(content, upload.name, **options)}
+def split_file(upload, user=None, **options):
+    """各种格式共享分段规则，成功生成预览后批量保存 Word 引用的图片。"""
+    images = {}
+    content = read_file(upload, images, user)
+    parts = split_text(content, upload.name, **options) if content and '\x00' not in content else []
+    if parts and images:
+        Image.objects.bulk_create(images.values(), batch_size=20)
+    return {'name': upload.name, 'content': parts}

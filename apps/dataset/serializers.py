@@ -1,14 +1,17 @@
 """数据集操作参数与 OpenAPI 响应。"""
 
 import soupsieve
+from django.conf import settings
 from drf_spectacular.utils import inline_serializer
 from rest_framework import serializers
 
+from apps.embedding.serializers import SearchInput
 from core.serializers import SimilarityField
 from core.serializers import validated
 from core.swagger_schema import ErrorResponse
 from core.swagger_schema import StandardResponseSerializer
 
+from .models import HitHandlingMethod
 from .splitting import compile_patterns
 from .web import site_url
 
@@ -21,7 +24,9 @@ class DatasetQuery(serializers.Serializer):
 
 
 class DocumentQuery(serializers.Serializer):
-    """文档列表与分页的名称条件。"""
+    """文档列表与分页的名称、命中类型条件。"""
+
+    hit_handling_method = serializers.ChoiceField(choices=HitHandlingMethod.choices, required=False, allow_blank=True)
 
     name = serializers.CharField(required=False, allow_blank=True, max_length=150)
 
@@ -65,15 +70,28 @@ class ParagraphEdit(ParagraphInput):
     content = serializers.CharField(max_length=4096, trim_whitespace=False, required=False)
 
 
-class DocumentInput(serializers.Serializer):
+class HitSettings(serializers.Serializer):
+    """综合得分包含反馈加权，直接回答阈值允许设置到 2。"""
+
+    hit_handling_method = serializers.ChoiceField(choices=HitHandlingMethod.choices, required=False)
+    directly_return_similarity = SimilarityField(max_value=2, required=False)
+
+
+class DocumentInput(HitSettings):
     """创建文档可以同时写入分段预览中的正文。"""
 
     name = serializers.CharField(max_length=150)
     paragraphs = ParagraphInput(many=True, required=False)
 
 
-class DocumentEdit(serializers.Serializer):
-    """编辑文档仅修改名称及启用状态。"""
+class DocumentEdit(HitSettings):
+    """编辑名称、启用状态、网页来源和命中方式。"""
+
+    meta = serializers.DictField(required=False)
+
+    def validate_meta(self, value):
+        """调整网页来源时沿用站点校验规则。"""
+        return validated(WebMeta, value) if self.context.get('is_web') else value
 
     name = serializers.CharField(max_length=150, required=False)
     is_active = serializers.BooleanField(required=False)
@@ -115,7 +133,15 @@ def validate_selector(value):
         raise serializers.ValidationError('正文选择器无效，请输入有效的 CSS 选择器') from None
 
 
-class WebInput(DatasetInfo):
+class JobOptions(serializers.Serializer):
+    """保留默认同步模式，浏览器通过 async 显式选择后台处理。"""
+
+    def get_fields(self):
+        """通过字段字典声明与 Python 关键字同名的接口参数。"""
+        return {**super().get_fields(), 'async': serializers.BooleanField(default=False)}
+
+
+class WebInput(DatasetInfo, JobOptions):
     """站点入口由抓取器统一校验网络可达范围。"""
 
     url = serializers.CharField(max_length=2048, validators=[site_url])
@@ -139,24 +165,72 @@ class WebMeta(serializers.Serializer):
         return attrs
 
 
-class SyncInput(serializers.Serializer):
+class WebDocumentsInput(serializers.Serializer):
+    """Web 文档只采集显式指定的地址。"""
+
+    source_url_list = serializers.ListField(
+        child=serializers.CharField(max_length=2048), allow_empty=False, max_length=100
+    )
+    selector = serializers.CharField(
+        max_length=256, required=False, allow_blank=True, allow_null=True, validators=[validate_selector]
+    )
+
+    def validate_source_url_list(self, urls):
+        """去掉锚点并执行规范化去重，沿用站点采集上限。"""
+        normalized = list(dict.fromkeys(site_url(url) for url in urls))
+        if len(normalized) > settings.WEB_SYNC_MAX_PAGES:
+            raise serializers.ValidationError(f'每次最多导入 {settings.WEB_SYNC_MAX_PAGES} 个网页')
+        return normalized
+
+
+class ProblemQuery(serializers.Serializer):
+    """问题库内容筛选。"""
+
+    content = serializers.CharField(required=False, allow_blank=True, max_length=256)
+
+
+class BatchInput(serializers.Serializer):
+    """兼容文档、段落删除使用的对象和迁移、问题管理使用的编号数组。"""
+
+    id_list = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=500)
+
+    def to_internal_value(self, data):
+        """路径内的资源仍需在事务中检查归属。"""
+        return super().to_internal_value({'id_list': data} if isinstance(data, list) else data)
+
+
+class BatchHitInput(BatchInput, HitSettings):
+    """批量设置必须明确指定处理方式。"""
+
+    hit_handling_method = serializers.ChoiceField(choices=HitHandlingMethod.choices)
+
+
+class ImageInput(serializers.Serializer):
+    """图片上传后还会核对实际格式与尺寸。"""
+
+    file = serializers.FileField()
+
+
+class ImageResult(StandardResponseSerializer):
+    """上传成功后返回可引用的图片地址。"""
+
+    data = serializers.CharField()
+
+
+class SyncInput(JobOptions):
     """支持覆盖同步及全量同步。"""
 
     sync_type = serializers.ChoiceField(choices=('replace', 'complete'))
 
 
-class DatasetHitInput(serializers.Serializer):
+class DatasetHitInput(SearchInput):
     """限定命中测试的候选数量和最低分。"""
-
-    query_text = serializers.CharField(max_length=4096)
-    top_number = serializers.IntegerField(min_value=1, max_value=10)
-    similarity = SimilarityField()
 
 
 class SplitInput(serializers.Serializer):
     """从 multipart 接受重复的文件和分段规则字段。"""
 
-    file = serializers.ListField(child=serializers.FileField(allow_empty_file=True), allow_empty=False)
+    file = serializers.ListField(child=serializers.FileField(allow_empty_file=True), allow_empty=False, max_length=50)
     patterns = serializers.ListField(
         child=serializers.CharField(max_length=512, trim_whitespace=False), max_length=30, required=False
     )
@@ -165,8 +239,8 @@ class SplitInput(serializers.Serializer):
 
     def validate_file(self, uploads):
         """先核验整批文件，超限时不读取任何文件内容。"""
-        if any(upload.size > 10 * 1024 * 1024 for upload in uploads):
-            raise serializers.ValidationError('单个文件不得超过 10 MB')
+        if any(upload.size > 100 * 1024 * 1024 for upload in uploads):
+            raise serializers.ValidationError('单个文件不得超过 100 MB')
         return uploads
 
     def validate_patterns(self, patterns):

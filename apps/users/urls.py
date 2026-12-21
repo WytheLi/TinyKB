@@ -1,9 +1,21 @@
 from django.urls import path
 
+from . import management_views
 from . import views
 
 app_name = 'user'
 urlpatterns = [
+    path('user_manage', management_views.Accounts.as_view(), name='accounts'),
+    path(
+        'user_manage/<int:current_page>/<int:page_size>', management_views.AccountPage.as_view(), name='account_page'
+    ),
+    path('user_manage/<int:user_id>', management_views.AccountDetail.as_view(), name='account_detail'),
+    path(
+        'user_manage/<int:user_id>/re_password',
+        management_views.ResetAccountPassword.as_view(),
+        name='account_password',
+    ),
+    path('user/current/initial_password', management_views.InitialPassword.as_view(), name='initial_password'),
     path('user', views.User.as_view(), name='profile'),
     path('user/list', views.Directory.as_view(), name='list'),
     path('user/login', views.Login.as_view(), name='login'),

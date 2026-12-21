@@ -5,18 +5,47 @@ import { useUserStore } from '@/stores/user'
 import { api, reportError } from './workspace'
 
 export interface Resource { id: string; name: string; desc?: string; user_id?: string | number }
+export interface RetrievalSettings {
+  search_mode: 'embedding' | 'keywords' | 'blend'
+  top_n: number
+  similarity: number
+  max_paragraph_char_number: number
+  no_references_setting: { status: 'ai_questioning' | 'designated_answer'; value: string }
+}
+
+/** 新建应用与后端使用相同的检索和提示词默认值。 */
+export function defaultRetrieval(): RetrievalSettings {
+  return {
+    search_mode: 'embedding', top_n: 3, similarity: 0.6, max_paragraph_char_number: 5000,
+    no_references_setting: { status: 'ai_questioning', value: '{question}' }
+  }
+}
+
+export const defaultPrompt = '已知信息：\n{data}\n回答要求：\n' +
+  '请基于资料使用与问题相同的语言回答，不要提及 <data> 标签。未找到相关信息时请说明并建议咨询技术支持或查阅官方文档。' +
+  '使用 Markdown 排版，完整保留相关图片、链接和代码。\n问题：\n{question}'
+
 export interface AppInput {
   name: string
   desc: string
   model_id: string | null
   multiple_rounds_dialogue: boolean
+  problem_optimization: boolean
+  dataset_setting: RetrievalSettings
+  model_setting: { prompt: string }
+  icon?: string
+  show_source?: boolean
   dataset_id_list: string[]
   prologue: string
   example: string[]
 }
 export interface Application extends AppInput { id: string; user_id: string | number; update_time: string }
-export interface LinkInfo { access_token: string; is_active: boolean }
-export interface KeyInfo { id: string; secret_key: string; is_active: boolean; create_time: string }
+export interface LinkInfo {
+  access_token: string; is_active: boolean; access_num: number; white_active: boolean; white_list: string[]; show_source: boolean
+}
+export interface KeyInfo {
+  id: string; secret_key: string; is_active: boolean; create_time: string; allow_cross_domain: boolean; cross_domain_list: string[]
+}
 export type Vote = '-1' | '0' | '1'
 export interface ChatRecord {
   id: string
@@ -26,6 +55,10 @@ export interface ChatRecord {
   message_tokens?: number
   answer_tokens?: number
   improve_paragraph_id_list?: string[]
+  paragraph_list?: Paragraph[]
+  padding_problem_text?: string
+  run_time?: number
+  operate?: boolean
 }
 export interface Paragraph {
   id: string
@@ -90,7 +123,7 @@ export async function chatApi<T>(path: string, token?: string, body?: unknown, m
 
 /** 流消息以空行分隔。缓冲分片使中文多字节字符和跨网络包的事件可完整解析。 */
 export async function streamAnswer(
-  chatId: string, prompt: string, record: ChatRecord, signal: AbortSignal, publicToken?: string
+  chatId: string, prompt: string, record: ChatRecord, signal: AbortSignal, publicToken?: string, regenerate = false
 ) {
   const token = publicToken ?? useUserStore().token
   try {
@@ -103,7 +136,7 @@ export async function streamAnswer(
         Accept: 'text/event-stream',
         Authorization: (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + token
       },
-      body: JSON.stringify({ message: prompt })
+      body: JSON.stringify({ message: prompt, stream: true, re_chat: regenerate })
     })
     if (!response.ok || !response.body || response.headers.get('content-type')?.includes('json')) {
       const data = await response.json().catch(() => null)
@@ -124,6 +157,9 @@ export async function streamAnswer(
           const chunk = JSON.parse(payload)
           if (chunk.error) throw new ApiError(chunk.error, 500)
           if (chunk.id) record.id = chunk.id
+          if (chunk.operate !== undefined) record.operate = chunk.has_sources ?? chunk.operate
+          if (chunk.paragraph_list) record.paragraph_list = chunk.paragraph_list
+          if (chunk.padding_problem_text) record.padding_problem_text = chunk.padding_problem_text
           record.answer_text += chunk.content || ''
           if (chunk.is_end) return
         }

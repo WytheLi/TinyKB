@@ -8,6 +8,7 @@ from django.core.cache import caches
 from django.utils.crypto import constant_time_compare
 from rest_framework.authentication import BaseAuthentication
 from rest_framework.authentication import TokenAuthentication
+from rest_framework.exceptions import PermissionDenied
 
 from core.exceptions import AppAuthenticationFailed
 from core.jwt_handler import jwt_decode_handler
@@ -46,6 +47,15 @@ class JWTTokenAuthentication(TokenAuthentication):
     """沿用 DRF 的 Authorization 头解析及认证挑战机制。"""
 
     keyword = settings.JWT_AUTH_HEADER_PREFIX
+
+    def authenticate(self, request):
+        """临时密码会话只能读本人资料、更新密码或退出，不能绕过首登页访问业务接口。"""
+        session = super().authenticate(request)
+        if session and session[0].must_change_password:
+            allowed = {'user:profile', 'user:initial_password', 'user:logout'}
+            if getattr(request.resolver_match, 'view_name', None) not in allowed:
+                raise PermissionDenied('请先修改初始密码')
+        return session
 
     def authenticate_credentials(self, key):
         """核验 JWT、Redis 登录状态、当前密码摘要及账户启用状态。"""

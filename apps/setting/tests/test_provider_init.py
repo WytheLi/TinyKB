@@ -16,9 +16,9 @@ class ProviderInitTests(TestCase):
         """迁移仅创建目录表，手动初始化只写供应商，不插入任何基础模型。"""
         self.assertFalse(ModelProvider.objects.exists())
         initialize_providers()
-        self.assertEqual(ModelProvider.objects.count(), 10)
+        self.assertEqual(ModelProvider.objects.count(), 11)
         self.assertEqual(
-            list(providers.active_providers().values_list('code', flat=True)), [providers.AZURE, providers.WENXIN]
+            set(providers.active_providers().values_list('code', flat=True)), set(providers.ADAPTER_FIELDS)
         )
         local = ModelProvider.objects.filter(deployment_type=ModelProvider.Deployment.LOCAL)
         self.assertEqual(set(local.values_list('code', flat=True)), {'model_ollama_provider', 'model_vllm_provider'})
@@ -32,5 +32,15 @@ class ProviderInitTests(TestCase):
         before = ModelProvider.objects.values().get(pk=provider.pk)
         initialize_providers()
         initialize_providers()
-        self.assertEqual(ModelProvider.objects.count(), 10)
+        self.assertEqual(ModelProvider.objects.count(), 11)
         self.assertEqual(ModelProvider.objects.values().get(pk=provider.pk), before)
+
+    def test_enable_adapted_provider_on_existing_database(self):
+        """升级时仅启用指定适配器，其他人工停用项和原名称保持不变。"""
+        ModelProvider.objects.create(code='model_deepseek_provider', name='专用服务', is_active=False)
+        ModelProvider.objects.create(code='model_glm_provider', name='停用', is_active=False)
+        initialize_providers(enable=['model_deepseek_provider'])
+        self.assertTrue(providers.active_providers().filter(name='专用服务').exists())
+        self.assertFalse(providers.active_providers().filter(name='停用').exists())
+        with self.assertRaises(ValueError):
+            initialize_providers(enable=['model_vllm_provider'])

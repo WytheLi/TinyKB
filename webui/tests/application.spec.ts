@@ -26,7 +26,7 @@ async function workspace(page: Page) {
     if (path === '/application/chat_message/chat') {
       const chunks = [
         { id: 'record', content: '请选择', is_end: false },
-        { id: 'record', content: '**上传文档**', is_end: true }
+        { id: 'record', content: '**上传文档**', is_end: true, operate: true }
       ]
       return route.fulfill({
         contentType: 'text/event-stream',
@@ -38,10 +38,14 @@ async function workspace(page: Page) {
       '/application/1/20': { records: [app], total: 1, current: 1, size: 20 },
       '/application/assistant': app,
       '/application/assistant/list_dataset': [dataset],
+      '/application/assistant/model': [],
+      '/application/assistant/statistics/chat_record_aggregate': { chat_record_count: 12, tokens_num: 60 },
+      '/application/assistant/statistics/chat_record_aggregate_trend': [{ day: '2026-04-01', chat_record_count: 12 }],
       '/application/assistant/access_token': { access_token: 'shared', is_active: true },
       '/application/assistant/api_key': [{ id: 'key', secret_key: 'sample-key', is_active: true }],
       '/application/authentication': 'visitor',
-      '/application/profile': app,
+      '/application/profile': { ...app, show_source: true },
+      '/application/assistant/chat/chat/chat_record/record': { ...turn, paragraph_list: [paragraph] },
       '/application/chat/open': 'chat',
       '/application/assistant/chat/open': 'chat',
       '/application/assistant/chat/1/20': {
@@ -144,6 +148,69 @@ test('重新生成成功后，先前中断且未保存的回答不能投票', as
   await expect(first.getByText('回答未完成')).toBeVisible()
 })
 
+test('预览与保存共用检索方式、问题优化、提示词和未命中设置', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/application/create')
+  await page.getByPlaceholder('请输入应用名称').fill('助手')
+  await page.getByPlaceholder('请输入提示词').fill('仅根据 {data} 回答 {question}')
+  await page.getByRole('switch').nth(1).click()
+  await page.getByRole('button', { name: '参数设置' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByText('全文检索', { exact: true }).click()
+  await dialog.getByText('指定回答', { exact: true }).click()
+  await dialog.getByPlaceholder('请输入指定回答').fill('请联系帮助台')
+  await dialog.getByRole('button', { name: /确\s*定/ }).click()
+  await page.getByPlaceholder('请输入问题').fill('流程是什么？')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.locator('.answer strong')).toHaveText('上传文档')
+  await page.getByRole('button', { name: '创建', exact: true }).click()
+  await expect(page).toHaveURL('/application')
+  for (const path of ['/application/chat/open', '/application']) {
+    expect(calls.find(call => call.path === path)?.body).toMatchObject({
+      problem_optimization: true, model_setting: { prompt: '仅根据 {data} 回答 {question}' },
+      dataset_setting: { search_mode: 'keywords', similarity: 0, no_references_setting: {
+        status: 'designated_answer', value: '请联系帮助台'
+      } }
+    })
+  }
+})
+
+test('公开聊天查看引用、重新生成并在刷新后沿用访客身份', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/ui/chat/shared')
+  await page.getByPlaceholder('请输入问题').fill('怎么导入？')
+  await page.getByRole('button', { name: '发送' }).click()
+  await page.getByRole('button', { name: '知识来源' }).click()
+  await expect(page.getByRole('dialog').getByText('导入说明')).toBeVisible()
+  await page.getByRole('dialog').locator('.ant-modal-close').click()
+  await expect(page.getByRole('dialog')).toBeHidden()
+  await page.getByTitle('重新生成').click()
+  await expect(page.getByTitle('重新生成')).toHaveCount(2)
+  expect(calls.filter(c => c.path.includes('/chat_message/')).map(c => c.body)).toEqual([
+    { message: '怎么导入？', stream: true, re_chat: false }, { message: '怎么导入？', stream: true, re_chat: true }
+  ])
+  await page.reload()
+  await expect(page.getByPlaceholder('请输入问题')).toBeVisible()
+  expect(calls.filter(c => c.path === '/application/authentication').at(-1)?.auth).toBe('JWT visitor')
+})
+
+test('概览按时间加载统计并可配置独立的嵌入白名单', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/application/assistant/overview')
+  await expect(page.getByText('2026-04-01', { exact: true }).first()).toBeVisible()
+  expect(calls.find(c => c.path.includes('/statistics/chat_record_aggregate_trend'))?.path).toContain('start_time=')
+  await page.getByRole('button', { name: '访问限制' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('switch').first().click()
+  await dialog.getByRole('switch').last().click()
+  await dialog.getByPlaceholder('每行一个嵌入来源', { exact: false }).fill('https://example.com')
+  await dialog.getByRole('button', { name: /确\s*定/ }).click()
+  await expect(page.getByText('访问设置已更新')).toBeVisible()
+  expect(calls.find(c => c.method === 'PUT')?.body).toMatchObject({
+    access_num: 100, white_active: true, show_source: true, white_list: ['https://example.com']
+  })
+})
+
 test('应用和知识库命中测试提交相似度并能查看分段', async ({ page }) => {
   const calls = await workspace(page)
   for (const path of ['/application/assistant', '/dataset/knowledge']) {
@@ -155,6 +222,21 @@ test('应用和知识库命中测试提交相似度并能查看分段', async ({
     const call = calls.find(c => c.path.startsWith(path + '/hit_test?'))
     expect(call?.path).toContain('similarity=0.6')
     expect(call?.path).toContain('top_number=5')
+  }
+})
+
+test('全文和混合检索使用独立的模式和阈值', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.goto('/dataset/knowledge/hit-test')
+  for (const [label, mode, limit] of [['全文检索', 'keywords', '0'], ['混合检索', 'blend', '130']]) {
+    await page.getByText(label, { exact: true }).click()
+    const threshold = page.getByRole('spinbutton').first()
+    if (mode === 'blend') await threshold.fill(limit)
+    await expect(threshold).toHaveValue(limit)
+    await page.getByPlaceholder('输入问题，测试匹配的知识库分段').fill('系统用户角色')
+    await page.getByRole('button', { name: /测试$/ }).click()
+    await expect.poll(() => calls.filter(c => c.path.includes('search_mode=' + mode)).length).toBe(1)
+    expect(calls.find(c => c.path.includes('search_mode=' + mode))?.path).toContain('similarity=' + Number(limit) / 100)
   }
 })
 

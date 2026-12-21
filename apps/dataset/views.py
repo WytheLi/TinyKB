@@ -1,9 +1,12 @@
 """数据集及下属资源的管理接口。"""
 
 from django.db.models import Count
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.parsers import MultiPartParser
+from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
 from apps.embedding.services import search
@@ -16,13 +19,16 @@ from core.serializers import validated
 from core.swagger_schema import ACTION_RESPONSES
 from core.swagger_schema import PAGE_PARAMETERS
 
+from . import batch
 from . import serializers as inputs
 from . import services
+from . import tasks
 from . import web
+from .images import save_image
 from .models import Dataset
 from .models import Document
+from .models import Image
 from .models import Paragraph
-from .models import Problem
 from .models import Type
 from .serializers import DETAIL
 from .serializers import LIST
@@ -30,6 +36,7 @@ from .serializers import PAGE
 from .splitting import PATTERNS
 from .splitting import split_file
 
+ID_ARRAY = {'application/json': {'type': 'array', 'items': {'type': 'string', 'format': 'uuid'}}}
 DATASET_FILTERS = [inputs.DatasetQuery]
 DOCUMENT_FILTERS = [inputs.DocumentQuery]
 PARAGRAPH_FILTERS = [inputs.ParagraphQuery]
@@ -190,6 +197,15 @@ class DatasetHitTest(WorkspaceView):
         return StandardResponse(data=search([dataset.pk], **data))
 
 
+class WebJob(WorkspaceView):
+    """异步采集进度与结果。"""
+
+    @extend_schema(tags=['知识库'], summary='查询文档任务', responses=DETAIL)
+    def get(self, request, task_id):
+        """只返回当前用户提交且尚未过期的任务。"""
+        return StandardResponse(data=tasks.job_status(request.user, task_id))
+
+
 class WebDataset(WorkspaceView):
     """从公开网页创建知识库。"""
 
@@ -202,7 +218,10 @@ class WebDataset(WorkspaceView):
     )
     def post(self, request):
         """首批网页与知识库一起保存。"""
-        dataset = web.create_web(validated(inputs.WebInput, request.data), request.user)
+        data = validated(inputs.WebInput, request.data)
+        if data.pop('async'):
+            return StandardResponse(data=tasks.enqueue(request.user, 'create', data))
+        dataset = web.create_web(data, request.user)
         return StandardResponse(data=services.dataset_data(dataset, request.user, include_documents=True))
 
 
@@ -221,6 +240,8 @@ class SyncWeb(WorkspaceView):
         """支持替换已有页面或完整重建。"""
         dataset = get_dataset(request, dataset_id)
         data = validated(inputs.SyncInput, request.query_params)
+        if data.pop('async'):
+            return StandardResponse(data=tasks.enqueue(request.user, 'sync', data, dataset.pk))
         return StandardResponse(data=web.sync_web(dataset, data['sync_type'], request.user))
 
 
@@ -249,7 +270,7 @@ class SplitDocuments(WorkspaceView):
         """重复的 file 和 patterns 保持客户端提交顺序。"""
         data = validated(inputs.SplitInput, request.data)
         files = data.pop('file')
-        return StandardResponse(data=[split_file(upload, **data) for upload in files])
+        return StandardResponse(data=[split_file(upload, user=request.user, **data) for upload in files])
 
 
 class Documents(WorkspaceView):
@@ -314,6 +335,98 @@ class BatchDocuments(WorkspaceView):
         imported = services.create_documents(dataset, items, request.user)
         return StandardResponse(data=[services.document_data(item) for item in imported])
 
+    @extend_schema(
+        tags=['知识库'],
+        summary='批量刷新文档',
+        parameters=[inputs.JobOptions],
+        request=inputs.BatchInput,
+        responses=ACTION_RESPONSES,
+    )
+    def put(self, request, dataset_id):
+        """网页重抓正文，普通文档重建索引。"""
+        dataset = get_dataset(request, dataset_id)
+        ids = validated(inputs.BatchInput, request.data)['id_list']
+        if validated(inputs.JobOptions, request.query_params)['async']:
+            return StandardResponse(
+                data=tasks.enqueue(request.user, 'refresh', {'id_list': list(map(str, ids))}, dataset.pk)
+            )
+        return StandardResponse(data=web.refresh_many(dataset, ids, request.user))
+
+    @extend_schema(tags=['知识库'], summary='批量删除文档', request=inputs.BatchInput, responses=ACTION_RESPONSES)
+    def delete(self, request, dataset_id):
+        """删除指定知识库的文档、正文、问题关联与索引。"""
+        dataset = get_dataset(request, dataset_id)
+        batch.delete_rows(dataset.documents.all(), validated(inputs.BatchInput, request.data)['id_list'])
+        return StandardResponse(data=True)
+
+
+class WebDocuments(WorkspaceView):
+    """按网址列表导入单页文档。"""
+
+    @extend_schema(
+        tags=['知识库'],
+        summary='添加网页文档',
+        parameters=[inputs.JobOptions],
+        request=inputs.WebDocumentsInput,
+        responses=LIST,
+    )
+    def post(self, request, dataset_id):
+        """仅采集指定页面，保留已有同地址文档的编号。"""
+        dataset = get_dataset(request, dataset_id)
+        data = validated(inputs.WebDocumentsInput, request.data)
+        if validated(inputs.JobOptions, request.query_params)['async']:
+            return StandardResponse(data=tasks.enqueue(request.user, 'import', data, dataset.pk))
+        rows = web.import_urls(dataset, data, request.user)
+        return StandardResponse(data=[services.document_data(row) for row in rows])
+
+
+class BatchHitHandling(WorkspaceView):
+    """批量维护文档的命中处理方式及直接回答阈值。"""
+
+    @extend_schema(
+        tags=['知识库'], summary='设置命中处理方式', request=inputs.BatchHitInput, responses=ACTION_RESPONSES
+    )
+    def put(self, request, dataset_id):
+        """整批校验后再统一修改。"""
+        dataset = get_dataset(request, dataset_id)
+        batch.update_hits(dataset, validated(inputs.BatchHitInput, request.data), request.user)
+        return StandardResponse(data=True)
+
+
+class MoveDocuments(WorkspaceView):
+    """整篇文档跨知识库迁移。"""
+
+    @extend_schema(tags=['知识库'], summary='批量迁移文档', request=ID_ARRAY, responses=ACTION_RESPONSES)
+    def put(self, request, dataset_id, target_dataset_id):
+        """迁移前分别检查两个知识库的管理权限。"""
+        source = get_dataset(request, dataset_id)
+        target = get_dataset(request, target_dataset_id)
+        batch.move_documents(source, target, validated(inputs.BatchInput, request.data)['id_list'], request.user)
+        return StandardResponse(data=True)
+
+
+class BatchParagraphs(WorkspaceView):
+    """批量维护段落。"""
+
+    @extend_schema(tags=['知识库'], summary='批量删除段落', request=inputs.BatchInput, responses=ACTION_RESPONSES)
+    def delete(self, request, dataset_id, document_id):
+        """仅删除当前文档下选中的分段。"""
+        document = get_document(request, dataset_id, document_id)
+        batch.delete_paragraphs(document, validated(inputs.BatchInput, request.data)['id_list'], request.user)
+        return StandardResponse(data=True)
+
+
+class MoveParagraphs(WorkspaceView):
+    """选择同一知识库或其他知识库的目标文档。"""
+
+    @extend_schema(tags=['知识库'], summary='批量迁移段落', request=ID_ARRAY, responses=ACTION_RESPONSES)
+    def put(self, request, dataset_id, document_id, target_dataset_id, target_document_id):
+        """核对两端文档所属知识库和权限。"""
+        source = get_document(request, dataset_id, document_id)
+        target = get_document(request, target_dataset_id, target_document_id)
+        batch.move_paragraphs(source, target, validated(inputs.BatchInput, request.data)['id_list'], request.user)
+        return StandardResponse(data=True)
+
 
 class DocumentDetail(WorkspaceView):
     """操作单篇文档。"""
@@ -333,7 +446,7 @@ class DocumentDetail(WorkspaceView):
     def put(self, request, dataset_id, document_id):
         """检索直接读取启用状态，无需重建全部向量。"""
         document = get_document(request, dataset_id, document_id)
-        data = validated(inputs.DocumentEdit, request.data)
+        data = validated(inputs.DocumentEdit, request.data, context={'is_web': document.type == Type.WEB})
         for key, value in data.items():
             setattr(document, key, value)
         document.updated_by = request.user
@@ -356,12 +469,17 @@ class DocumentRefresh(WorkspaceView):
         tags=['知识库'],
         operation_id='dataset_document_refresh_put',
         summary='刷新文档',
+        parameters=[inputs.JobOptions],
         request=None,
         responses=ACTION_RESPONSES,
     )
     def put(self, request, dataset_id, document_id):
         """网页重新下载，普通文件仅重建索引。"""
         document = get_document(request, dataset_id, document_id)
+        if validated(inputs.JobOptions, request.query_params)['async']:
+            return StandardResponse(
+                data=tasks.enqueue(request.user, 'refresh', {'id_list': [str(document.pk)]}, dataset_id)
+            )
         refresh = web.refresh_web if document.type == Type.WEB else services.refresh_document
         return StandardResponse(data=refresh(document, request.user))
 
@@ -449,7 +567,7 @@ class Problems(WorkspaceView):
     def get(self, request, **kwargs):
         """只列出当前段落的问题。"""
         paragraph = get_paragraph(request, **kwargs)
-        return StandardResponse(data=[services.problem_data(item) for item in paragraph.problems.all()])
+        return StandardResponse(data=[services.problem_data(item, paragraph) for item in paragraph.problems.all()])
 
     @extend_schema(
         tags=['知识库'],
@@ -463,7 +581,7 @@ class Problems(WorkspaceView):
         paragraph = get_paragraph(request, **kwargs)
         data = validated(inputs.ProblemInput, request.data)
         problem = services.create_problem(paragraph, data, request.user)
-        return StandardResponse(data=services.problem_data(problem))
+        return StandardResponse(data=services.problem_data(problem, paragraph))
 
 
 class ProblemDetail(WorkspaceView):
@@ -475,5 +593,158 @@ class ProblemDetail(WorkspaceView):
     def delete(self, request, problem_id, **kwargs):
         """问题删除后不再命中，保留其他问题和原段落。"""
         paragraph = get_paragraph(request, **kwargs)
-        get_object_or_404(Problem, pk=problem_id, paragraph=paragraph).delete()
+        batch.association(paragraph, problem_id, request.user, remove=True, cleanup=True)
         return StandardResponse(data=True)
+
+
+class Associate(WorkspaceView):
+    """将已有问题关联到段落。"""
+
+    @extend_schema(tags=['问题库'], summary='关联问题', request=None, responses=ACTION_RESPONSES)
+    def put(self, request, problem_id, **kwargs):
+        """重复提交不会产生重复索引。"""
+        batch.association(get_paragraph(request, **kwargs), problem_id, request.user)
+        return StandardResponse(data=True)
+
+
+class Disassociate(WorkspaceView):
+    """解除问题与段落的关联。"""
+
+    @extend_schema(tags=['问题库'], summary='解除问题关联', request=None, responses=ACTION_RESPONSES)
+    def put(self, request, problem_id, **kwargs):
+        """保留独立的问题库记录。"""
+        batch.association(get_paragraph(request, **kwargs), problem_id, request.user, remove=True)
+        return StandardResponse(data=True)
+
+
+def questions(request, dataset_id):
+    """列表和分页一次查询每个问题的关联数。"""
+    dataset = get_dataset(request, dataset_id)
+    rows = dataset.problems.annotate(paragraph_count=Count('paragraphs')).order_by('-created_at', 'pk')
+    return filtered(request, rows, inputs.ProblemQuery)
+
+
+class QuestionLibrary(WorkspaceView):
+    """知识库独立维护的问题。"""
+
+    @extend_schema(
+        tags=['问题库'],
+        operation_id='dataset_questions_list',
+        summary='列出问题',
+        parameters=[inputs.ProblemQuery],
+        responses=LIST,
+    )
+    def get(self, request, dataset_id):
+        """按内容过滤，可用于段落编辑器已有问题选择。"""
+        return StandardResponse(data=[services.problem_data(item) for item in questions(request, dataset_id)])
+
+    @extend_schema(
+        tags=['问题库'],
+        summary='添加问题',
+        request={'application/json': {'type': 'array', 'items': {'type': 'string', 'maxLength': 256}}},
+        responses=LIST,
+    )
+    def post(self, request, dataset_id):
+        """问题可批量创建，暂不关联任何文档与段落。"""
+        dataset = get_dataset(request, dataset_id)
+        items = validated(inputs.ProblemInput, request.data, many=True, allow_empty=False, max_length=500)
+        created = batch.create_questions(dataset, items, request.user)
+        return StandardResponse(data=[services.problem_data(item) for item in created])
+
+
+class QuestionPage(WorkspaceView):
+    """问题库分页。"""
+
+    @extend_schema(
+        tags=['问题库'],
+        operation_id='dataset_questions_page',
+        summary='分页查询问题',
+        parameters=[inputs.ProblemQuery, *PAGE_PARAMETERS],
+        responses=PAGE,
+    )
+    def get(self, request, dataset_id, current_page, page_size):
+        """仅序列化当前页。"""
+        return StandardResponse(
+            data=page(questions(request, dataset_id), current_page, page_size, services.problem_data)
+        )
+
+
+class BatchQuestions(WorkspaceView):
+    """问题库批量删除。"""
+
+    @extend_schema(tags=['问题库'], summary='批量删除问题', request=ID_ARRAY, responses=ACTION_RESPONSES)
+    def delete(self, request, dataset_id):
+        """同时清理问题关联和对应向量。"""
+        dataset = get_dataset(request, dataset_id)
+        batch.delete_rows(dataset.problems.all(), validated(inputs.BatchInput, request.data)['id_list'])
+        return StandardResponse(data=True)
+
+
+class QuestionDetail(WorkspaceView):
+    """单个问题管理。"""
+
+    @extend_schema(tags=['问题库'], operation_id='dataset_question_detail', summary='问题详情', responses=DETAIL)
+    def get(self, request, dataset_id, problem_id):
+        """返回当前问题及其关联数量。"""
+        item = get_object_or_404(questions(request, dataset_id), pk=problem_id)
+        return StandardResponse(data=services.problem_data(item))
+
+    @extend_schema(tags=['问题库'], summary='编辑问题', request=inputs.ProblemInput, responses=DETAIL)
+    def put(self, request, dataset_id, problem_id):
+        """修改对所有关联段落生效。"""
+        dataset = get_dataset(request, dataset_id)
+        data = validated(inputs.ProblemInput, request.data)
+        return StandardResponse(
+            data=services.problem_data(batch.edit_question(dataset, problem_id, data, request.user))
+        )
+
+    @extend_schema(tags=['问题库'], summary='删除问题', responses=ACTION_RESPONSES)
+    def delete(self, request, dataset_id, problem_id):
+        """保留关联的段落及其正文索引。"""
+        dataset = get_dataset(request, dataset_id)
+        get_object_or_404(dataset.problems, pk=problem_id).delete()
+        return StandardResponse(data=True)
+
+
+class QuestionParagraphs(WorkspaceView):
+    """问题关联的段落列表。"""
+
+    @extend_schema(tags=['问题库'], summary='列出问题关联的段落', responses=LIST)
+    def get(self, request, dataset_id, problem_id):
+        """预加载文档及问题，避免每个段落重复查询。"""
+        dataset = get_dataset(request, dataset_id)
+        problem = get_object_or_404(dataset.problems, pk=problem_id)
+        rows = problem.paragraphs.filter(dataset=dataset).select_related('document').prefetch_related('problems')
+        return StandardResponse(
+            data=[
+                {**services.paragraph_data(item), 'document_name': item.document.name, 'dataset_name': dataset.name}
+                for item in rows
+            ]
+        )
+
+
+class UploadImage(WorkspaceView):
+    """管理端上传正文插图或应用图标。"""
+
+    parser_classes = [MultiPartParser]
+
+    @extend_schema(tags=['图片'], summary='上传图片', request=inputs.ImageInput, responses=inputs.ImageResult)
+    def post(self, request):
+        """返回可以直接插入 Markdown 的相对地址。"""
+        upload = validated(inputs.ImageInput, request.data)['file']
+        return StandardResponse(data=save_image(upload, request.user))
+
+
+class ReadImage(APIView):
+    """允许公开聊天页、浏览器图片元素读取经校验的图片。"""
+
+    authentication_classes = []
+    permission_classes = [AllowAny]
+
+    @extend_schema(tags=['图片'], summary='读取图片', auth=[], responses={(200, 'image/*'): OpenApiTypes.BINARY})
+    def get(self, request, image_id):
+        """只提供已通过格式校验的二进制内容。"""
+        image = get_object_or_404(Image, pk=image_id)
+        return HttpResponse(
+            bytes(image.image), content_type=image.content_type, headers={'X-Content-Type-Options': 'nosniff'}
+        )

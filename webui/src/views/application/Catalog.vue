@@ -69,7 +69,10 @@ onBeforeUnmount(() => observer?.disconnect())
     <div class="wk-grid">
       <article v-for="app in rows" :key="app.id" class="wk-panel wk-tile">
         <RouterLink :to="'/application/' + app.id + '/overview'" class="card-link wk-stack">
-          <div class="wk-toolbar wk-title"><AppstoreOutlined class="badge" /> {{ app.name }}</div>
+          <div class="wk-toolbar wk-title">
+            <img v-if="app.icon" :src="app.icon" width="36" height="36" alt="" />
+            <AppstoreOutlined v-else class="badge" /> {{ app.name }}
+          </div>
           <p class="wk-muted">{{ app.desc || '暂无描述' }}</p>
         </RouterLink>
         <div class="wk-toolbar">

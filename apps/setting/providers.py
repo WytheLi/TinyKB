@@ -4,9 +4,11 @@ import base64
 import json
 import re
 from contextlib import contextmanager
+from http.client import HTTPConnection
 from http.client import HTTPException
 from http.client import HTTPSConnection
 from urllib.parse import quote
+from urllib.parse import urlencode
 from urllib.parse import urlsplit
 
 from cryptography.fernet import Fernet
@@ -17,7 +19,10 @@ from rest_framework.exceptions import ValidationError
 
 from core.exceptions import AppApiException
 
+from . import endpoints
 from . import model_catalog
+from . import spark
+from .models import Model
 from .models import ModelProvider
 
 AZURE = 'model_azure_provider'
@@ -26,9 +31,28 @@ MASK = '********'
 QIANFAN_HOST = 'qianfan.baidubce.com'
 # 代码仅登记已实现的调用协议和凭据字段，供应商名称、启用状态和模型清单由数据库管理。
 ADAPTER_FIELDS = {
-    AZURE: {'api_base': 'API 域名', 'api_key': 'API Key', 'deployment_name': '部署名'},
+    AZURE: {'api_base': 'API 域名', 'api_key': 'API Key', 'deployment_name': '部署名', 'api_version': 'API 版本'},
     WENXIN: {'api_key': 'API Key'},
+    **{code: {'api_key': 'API Key'} for code in (endpoints.DEEPSEEK, endpoints.QWEN, endpoints.GLM)},
+    **{
+        code: {'api_base': 'API 域名', 'api_key': 'API Key'}
+        for code in (endpoints.OPENAI, endpoints.KIMI, endpoints.OLLAMA)
+    },
+    endpoints.SPARK: {
+        'spark_api_url': 'WebSocket 地址',
+        'spark_app_id': 'APP ID',
+        'spark_api_key': 'API Key',
+        'spark_api_secret': 'API Secret',
+    },
 }
+OPTIONAL_FIELDS = {
+    (AZURE, 'api_version'),
+    (endpoints.OPENAI, 'api_base'),
+    (endpoints.KIMI, 'api_base'),
+    (endpoints.OLLAMA, 'api_base'),
+    (endpoints.OLLAMA, 'api_key'),
+}
+SECRET_SUFFIXES = ('_key', '_secret')
 # 联动表单沿用历史方法名，统一映射到三个只读的目录操作。
 CATALOG_METHODS = {
     'model_type_list': 'model_type_list',
@@ -49,19 +73,21 @@ def check_model(model):
     """在开始流式响应前检查模型状态，让客户端能区分配置失效与网络中断。"""
     if not model.is_active:
         raise ValidationError('模型已停用')
+    if model.status != Model.Status.SUCCESS:
+        raise ValidationError('模型未下载完成，请检查下载状态')
     if model.provider not in ADAPTER_FIELDS or not model_catalog.can_invoke(model.provider, model.model_name):
         raise ValidationError('供应商或基础模型已停用，请联系应用管理员更换模型')
 
 
 def model_fields(provider):
-    """两种供应商共用表单描述，密钥字段只显示占位符。"""
+    """表单与保存校验共用字段定义，密钥字段只显示占位符。"""
     return [
         {
             'field': field,
             'label': label,
-            'input_type': 'PasswordInput' if field.endswith('_key') else 'TextInput',
-            'required': True,
-            'default_value': '',
+            'input_type': 'PasswordInput' if field.endswith(SECRET_SUFFIXES) else 'TextInput',
+            'required': (provider, field) not in OPTIONAL_FIELDS,
+            'default_value': settings.AZURE_OPENAI_API_VERSION if field == 'api_version' else '',
             'attrs': {},
             'props_info': {},
         }
@@ -124,9 +150,9 @@ def azure_host(endpoint):
 
 
 @contextmanager
-def post(host, path, data, headers):
+def post(host, path, data, headers, *, local_http=False):
     """仅连接指定供应商，不跟随重定向或将原始服务错误返回浏览器。"""
-    conn = HTTPSConnection(host, timeout=45)
+    conn = (HTTPConnection if local_http else HTTPSConnection)(host, timeout=45)
     body = json.dumps(data).encode()
     try:
         conn.request('POST', path, body, {'Content-Type': 'application/json', **headers})
@@ -141,13 +167,16 @@ def post(host, path, data, headers):
 
 
 def generate(provider, name, credentials, messages):
-    """将两类供应商的流式返回统一转换为增量文本。"""
+    """将各家供应商的流式返回统一转换为增量文本。"""
     headers = {}
     body = {'messages': messages, 'stream': True}
+    local_http = False
     if provider == AZURE:
         host = azure_host(credentials['api_base'])
         deployment = quote(credentials['deployment_name'], safe='')
-        path = f'/openai/deployments/{deployment}/chat/completions?api-version={settings.AZURE_OPENAI_API_VERSION}'
+        version = credentials.get('api_version', settings.AZURE_OPENAI_API_VERSION)
+        query = urlencode({'api-version': version})
+        path = f'/openai/deployments/{deployment}/chat/completions?{query}'
         headers['api-key'] = credentials['api_key']
     elif provider == WENXIN:
         # V2 用 Bearer 凭据和请求体中的模型 ID，保留知识库提示词的 system 角色。
@@ -155,9 +184,19 @@ def generate(provider, name, credentials, messages):
         path = '/v2/chat/completions'
         headers['Authorization'] = 'Bearer ' + credentials['api_key']
         body['model'] = name
+    elif provider == endpoints.SPARK:
+        yield from spark.generate(name, credentials, messages)
+        return
+    elif provider in endpoints.CLOUD_BASES or provider == endpoints.OLLAMA:
+        url = endpoints.service_url(provider)
+        host = url.netloc
+        local_http = url.scheme == 'http'
+        path = url.path + ('/v1' if provider == endpoints.OLLAMA else '') + '/chat/completions'
+        headers = endpoints.bearer(credentials.get('api_key'))
+        body['model'] = name
     else:
         raise ValidationError('不支持的供应商或基础模型')
-    with post(host, path, body, headers) as response:
+    with post(host, path, body, headers, local_http=local_http) as response:
         emitted = False
         completed = False
         for line in response:

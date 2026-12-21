@@ -1,6 +1,8 @@
 """用户注册、邮箱验证、登录会话与密码管理。"""
 
+from django.conf import settings
 from drf_spectacular.utils import extend_schema
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.views import APIView
 
 from apps.common.views import PublicView
@@ -13,6 +15,7 @@ from apps.users.serializers import RegisterSerializer
 from apps.users.serializers import RePasswordSerializer
 from apps.users.serializers import SendEmailSerializer
 from apps.users.serializers import UserSerializer
+from apps.users.serializers.account import AccountProfile
 from apps.users.serializers.directory import DirectoryQuery
 from apps.users.verification import RESET_PASSWORD
 from apps.users.verification import EmailVerification
@@ -57,7 +60,7 @@ class User(APIView):
     )
     def get(self, request):
         """只读取经 JWT 验证的账户。"""
-        return StandardResponse(data=UserSerializer(request.user).data)
+        return StandardResponse(data=AccountProfile(request.user).data)
 
 
 class Directory(APIView):
@@ -84,6 +87,8 @@ class Register(PublicView):
     @extend_schema(tags=['用户'], summary='用户注册', request=RegisterSerializer, responses=TEXT_RESPONSES, auth=[])
     def post(self, request):
         """验证并创建普通用户。"""
+        if not settings.ALLOW_REGISTRATION:
+            raise PermissionDenied('自助注册已关闭，请联系管理员')
         serializer = RegisterSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
         serializer.save()

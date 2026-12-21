@@ -40,6 +40,9 @@ def response(rows, status=200):
     AZURE_OPENAI_CATALOG_API_KEY='catalog-azure-key',
     AZURE_OPENAI_API_VERSION='2024-10-21',
     MODEL_VERIFY_ON_SAVE=False,
+    MODEL_PROVIDER_ENDPOINTS={},
+    MODEL_CATALOG_MODELS={},
+    MODEL_CATALOG_API_KEYS={},
 )
 class CatalogSyncTests(SettingsCase):
     """每项测试使用真实的测试 Redis 命名空间，仅模拟外部供应商。"""
@@ -204,11 +207,11 @@ class CatalogSyncTests(SettingsCase):
     def test_provider_database_controls_availability(self):
         """规划中的服务没有调用适配器，停用现有服务会同时关闭列表、保存和同步。"""
         ModelProvider.objects.filter(pk=providers.AZURE).update(name='我的 Azure')
-        ModelProvider.objects.filter(pk=providers.WENXIN).update(is_active=False)
-        ModelProvider.objects.filter(pk='model_ollama_provider').update(is_active=True)
+        ModelProvider.objects.exclude(pk=providers.AZURE).update(is_active=False)
+        ModelProvider.objects.filter(pk='model_vllm_provider').update(is_active=True)
         listed = self.client.get('/api/provider').json()['data']
         self.assertEqual(listed, [{'provider': providers.AZURE, 'name': '我的 Azure', 'icon': ''}])
-        for code in (providers.WENXIN, 'model_ollama_provider'):
+        for code in (providers.WENXIN, 'model_vllm_provider'):
             query = {**self.query, 'provider': code}
             self.assertEqual(self.client.get('/api/provider/model_list', query).status_code, 400)
             payload = {**query, 'name': '拒绝创建', 'model_name': 'ernie-5.1', 'credential': {'api_key': 'test'}}

@@ -13,8 +13,10 @@ from django.db.models import prefetch_related_objects
 from apps.dataset.models import Paragraph
 from apps.dataset.models import Status
 
+from . import keywords
 from . import semantic
 from .models import Embedding
+from .models import SearchMode
 from .models import SourceType
 
 
@@ -43,6 +45,7 @@ def index_rows(paragraph, problems):
         source_type=SourceType.PARAGRAPH,
         paragraph=paragraph,
         embedding=vectorize(f'{paragraph.title} {paragraph.content}'),
+        search_terms=keywords.terms(paragraph.content, paragraph.title),
     )
     for problem in problems:
         yield Embedding(
@@ -51,6 +54,7 @@ def index_rows(paragraph, problems):
             paragraph=paragraph,
             problem=problem,
             embedding=vectorize(problem.content),
+            search_terms=keywords.terms(problem.content),
         )
 
 
@@ -81,6 +85,8 @@ def hit_data(item, similarity, score):
         'dataset_id': str(paragraph.dataset_id),
         'document_id': str(paragraph.document_id),
         'document_name': paragraph.document.name,
+        'hit_handling_method': paragraph.document.hit_handling_method,
+        'directly_return_similarity': paragraph.document.directly_return_similarity,
         'dataset_name': paragraph.dataset.name,
         'source_id': str(item.source_id),
         'source_type': item.source_type,
@@ -98,10 +104,16 @@ def hit_data(item, similarity, score):
     }
 
 
-def search(dataset_ids, query_text, top_number=3, similarity=0.0, exclude_paragraph_ids=None):
-    """在指定知识库中按向量相关度和实时投票检索，每个段落仅保留最佳来源。"""
-    query = vectorize(query_text)
-    if not dataset_ids or not query:
+def search(
+    dataset_ids, query_text, top_number=3, similarity=0.0, exclude_paragraph_ids=None, search_mode=SearchMode.EMBEDDING
+):
+    """在授权范围内对同一来源融合向量与全文得分，然后按段落去重。"""
+    mode = SearchMode(search_mode)
+    if not dataset_ids or not query_text.strip():
+        return []
+    query = vectorize(query_text) if mode != SearchMode.KEYWORDS else {}
+    words = set(list(dict.fromkeys(keywords.tokenize(query_text)))[:64]) if mode != SearchMode.EMBEDDING else set()
+    if not query and not words:
         return []
     candidates = Embedding.objects.filter(
         paragraph__dataset_id__in=dataset_ids, paragraph__is_active=True, paragraph__document__is_active=True
@@ -109,12 +121,16 @@ def search(dataset_ids, query_text, top_number=3, similarity=0.0, exclude_paragr
     if exclude_paragraph_ids:
         candidates = candidates.exclude(paragraph_id__in=exclude_paragraph_ids)
 
-    candidates = semantic.matching_vectors(candidates, query, similarity)
+    if words:
+        candidates = keywords.ranked(candidates, words, mode == SearchMode.KEYWORDS)
+    if mode == SearchMode.EMBEDDING:
+        candidates = semantic.matching_vectors(candidates, query, similarity)
     # 数据库按批读取索引，避免所有文档向量同时驻留内存。
     best = {}
     for item in candidates.order_by('source_type', 'id').iterator(chunk_size=100):
-        distance = semantic.cosine(item, query)
-        relevance = min(1.0, round(distance, 10))
+        # 混合模式先相加再判断阈值，避免单路分数较低的相关段落被过早过滤。
+        distance = max(0, min(1.0, semantic.cosine(item, query))) if query else 0
+        relevance = round(distance + keywords.score(item, words), 10)
         if relevance <= similarity or relevance <= 0:
             continue
         source = item.problem or item.paragraph

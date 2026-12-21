@@ -100,6 +100,13 @@ class ProviderModel(BaseModel):
 class Model(BaseModel):
     """个人配置保留供应商编码和模型 ID 快照，凭据只在此表加密保存。"""
 
+    class Status(models.TextChoices):
+        """本地基础模型尚未拉取成功时，禁止进入应用对话。"""
+
+        SUCCESS = 'SUCCESS', '可用'
+        DOWNLOAD = 'DOWNLOAD', '下载中'
+        ERROR = 'ERROR', '下载失败'
+
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name = models.CharField(max_length=128)
@@ -108,6 +115,8 @@ class Model(BaseModel):
     provider = models.CharField(max_length=64)
     credential = models.TextField()
     is_active = models.BooleanField(default=True)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.SUCCESS)
+    meta = models.JSONField(default=dict, blank=True)
 
     class Meta:
         """模型名称在单个账户内唯一。"""

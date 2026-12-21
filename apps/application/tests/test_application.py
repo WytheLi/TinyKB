@@ -194,4 +194,6 @@ class ApplicationTests(APITestCase):
         params = {'query_text': '支持', 'top_number': 2, 'similarity': 0.3}
         response = self.client.get(self.url + '/hit_test', params)
         self.assertEqual(response.json()['data'], search.return_value)
-        search.assert_called_once_with([self.dataset.pk], '支持', 2, 0.3)
+        search.assert_called_once_with(
+            [self.dataset.pk], query_text='支持', top_number=2, similarity=0.3, search_mode='embedding'
+        )

@@ -1,13 +1,17 @@
 """正式问答、临时预览及对话日志管理。"""
 
 from django.core.cache import cache
+from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.renderers import JSONRenderer
 
 from apps.dataset.models import Dataset
+from apps.dataset.services import delete_paragraph
 from apps.dataset.services import paragraph_data
+from apps.setting.access import require_access
 from apps.setting.access import visible
 from core.locks import redis_lock
 from core.response import StandardResponse
@@ -24,12 +28,15 @@ from .chat import chat_key
 from .chat import open_chat
 from .chat import stream_answer
 from .models import Chat
+from .reports import export_logs
+from .reports import statistics
 from .serializers import ChatSerializer
 from .serializers import ImproveInput
 from .serializers import LogQuery
 from .serializers import MessageInput
+from .serializers import PreviewInput
 from .serializers import RecordSerializer
-from .serializers import SourceInput
+from .serializers import StatisticsQuery
 from .serializers import VoteInput
 from .services import chat_list
 from .services import get_record
@@ -54,10 +61,10 @@ class ChatOpen(InvocationView):
 class PreviewOpen(ManagementView):
     """编辑应用时的临时预览。"""
 
-    @extend_schema(tags=['应用会话'], summary='打开预览会话', request=SourceInput, responses=TEXT_RESPONSES)
+    @extend_schema(tags=['应用会话'], summary='打开预览会话', request=PreviewInput, responses=TEXT_RESPONSES)
     def post(self, request):
         """未保存的配置也可以进行对话测试。"""
-        return StandardResponse(data=open_chat(request, data=validated(SourceInput, request.data)))
+        return StandardResponse(data=open_chat(request, data=validated(PreviewInput, request.data)))
 
 
 class EventStreamRenderer(JSONRenderer):
@@ -80,8 +87,7 @@ class Message(InvocationView):
     )
     def post(self, request, chat_id):
         """以包含 chat_id、id、content、operate 和 is_end 的事件输出回复。"""
-        question = validated(MessageInput, request.data)['message']
-        return stream_answer(request, chat_id, question)
+        return stream_answer(request, chat_id, validated(MessageInput, request.data))
 
 
 class Logs(InvocationView):
@@ -188,3 +194,71 @@ class Improve(ManagementView):
         data = validated(ImproveInput, request.data)
         record = improve(app, chat_id, chat_record_id, dataset_id, document_id, request.user, data)
         return StandardResponse(data=RecordSerializer(record).data)
+
+
+class DeleteImprovement(ManagementView):
+    """撤销标注并同步删除写入知识库的段落。"""
+
+    @extend_schema(tags=['对话标注'], summary='删除回答标注', responses=ACTION_RESPONSES)
+    @transaction.atomic
+    def delete(self, request, application_id, chat_id, chat_record_id, dataset_id, document_id, paragraph_id):
+        """必须同时匹配该回答的标注、文档、知识库以及当前管理权限。"""
+        app = application_for(request, application_id)
+        record = get_record(app, chat_id, chat_record_id, lock=True)
+        paragraph = get_object_or_404(
+            record.improvements.select_related('dataset', 'document'),
+            pk=paragraph_id,
+            dataset_id=dataset_id,
+            document_id=document_id,
+        )
+        require_access(paragraph.dataset, request.user, 'DATASET', 'MANAGE')
+        delete_paragraph(paragraph, request.user)
+        return StandardResponse(data=True)
+
+
+class RecordDetail(InvocationView):
+    """查询单轮详情，访客只在应用允许时可读取自己的引用来源。"""
+
+    @extend_schema(
+        operation_id='application_record_detail',
+        tags=['对话日志'],
+        summary='获取回答和知识来源',
+        responses=schema.RECORD,
+    )
+    def get(self, request, application_id, chat_id, chat_record_id):
+        """当前链接开关优先于会话创建时的设置。"""
+        app = application_for(request, application_id)
+        record = get_record(app, chat_id, chat_record_id)
+        auth = request.auth
+        if isinstance(auth, ApplicationAuth) and auth.public:
+            if not auth.link.show_source or auth.participant != record.chat.participant:
+                raise PermissionDenied('无权查看知识来源')
+        return StandardResponse(data=RecordSerializer(record).data)
+
+
+class Export(ManagementView):
+    """按当前筛选条件导出日志。"""
+
+    @extend_schema(
+        tags=['对话日志'], summary='导出对话日志', parameters=[LogQuery], responses={200: OpenApiTypes.BINARY}
+    )
+    def get(self, request, application_id):
+        """仅工作区用户可以批量导出。"""
+        app = application_for(request, application_id, logs=True)
+        return export_logs(app, validated(LogQuery, request.query_params))
+
+
+class Statistics(ManagementView):
+    """访客新增、用户活跃、回答和用量统计。"""
+
+    trend = False
+    customers_only = False
+
+    @extend_schema(
+        tags=['应用统计'], summary='查询应用统计', parameters=[StatisticsQuery], responses={200: OpenApiTypes.OBJECT}
+    )
+    def get(self, request, application_id):
+        """指标类型由明确注册的路由决定，不接受任意数据库字段。"""
+        app = application_for(request, application_id)
+        dates = validated(StatisticsQuery, request.query_params)
+        return StandardResponse(data=statistics(app, dates, trend=self.trend, customers_only=self.customers_only))

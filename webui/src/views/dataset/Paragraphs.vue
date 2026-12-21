@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Button, Card, Empty, InputSearch, Modal, Select, Space, Spin, Switch, Tooltip, message } from 'ant-design-vue'
-import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined } from '@ant-design/icons-vue'
+import { Button, Card, Checkbox, Empty, InputSearch, Modal, Select, Space, Spin, Switch, Tooltip, message } from 'ant-design-vue'
+import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SwapOutlined } from '@ant-design/icons-vue'
 import { api, mergePage, type Page } from '@/api/workspace'
 import ParagraphDialog from '@/components/workspace/ParagraphDialog.vue'
+
+import MoveDialog from './MoveDialog.vue'
 
 interface Paragraph {
   id: string
@@ -20,6 +22,38 @@ const router = useRouter()
 const doc = computed(() => `/dataset/${route.params.id}/document/${route.params.documentId}`)
 const endpoint = computed(() => doc.value + '/paragraph')
 const heading = ref('')
+const selecting = ref(false)
+const selected = ref<string[]>([])
+const move = ref<InstanceType<typeof MoveDialog>>()
+const sourceUrl = ref('')
+
+/** 每次重新检索或移动后重置选中记录。 */
+function resetSelection() {
+  selected.value = []
+  selecting.value = false
+}
+
+/** 选择状态下点击卡片只改变选择，正常状态打开详情。 */
+function activate(item: Paragraph) {
+  if (!selecting.value) return dialog.value?.open(item)
+  if (selected.value.includes(item.id)) selected.value = selected.value.filter(id => id !== item.id)
+  else selected.value.push(item.id)
+}
+
+/** 批量删除使用服务端的原子操作，完成后重新读取记录。 */
+function deleteSelection() {
+  const ids = [...selected.value]
+  const url = endpoint.value + '/_batch'
+  Modal.confirm({
+    title: '确认删除选中的 ' + ids.length + ' 个分段？',
+    content: '删除后无法恢复，问题库中的问题会保留。', okType: 'danger', okText: '删除', cancelText: '取消',
+    async onOk() {
+      await api(url, 'DELETE', { id_list: ids })
+      await load(true)
+      message.success('已删除选中分段')
+    }
+  })
+}
 const rows = ref<Paragraph[]>([])
 const total = ref(0)
 const query = ref('')
@@ -37,6 +71,7 @@ let revision = 0
 async function load(reset = false) {
   if (!reset && (busy.value || rows.value.length >= total.value)) return
   if (reset) {
+    resetSelection()
     rows.value = []
     total.value = 0
     applied.value = query.value.trim()
@@ -58,11 +93,15 @@ async function load(reset = false) {
 
 watch(doc, async path => {
   heading.value = ''
+  sourceUrl.value = ''
   query.value = ''
   void load(true)
   try {
-    const result = await api<{ name: string }>(path)
-    if (doc.value === path) heading.value = result.name
+    const result = await api<{ name: string; meta?: { source_url?: string } }>(path)
+    if (doc.value === path) {
+      heading.value = result.name
+      sourceUrl.value = result.meta?.source_url || ''
+    }
   } catch { return }
 }, { immediate: true })
 
@@ -117,8 +156,16 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
         <ArrowLeftOutlined />
       </Button>
       <h2 :title="heading">{{ heading || '文档详情' }}</h2>
+      <template v-if="selecting">
+        <span>已选 {{ selected.length }} 项</span>
+        <Button :disabled="!selected.length" @click="move?.open(selected)">迁移</Button>
+        <Button danger :disabled="!selected.length" @click="deleteSelection">批量删除</Button>
+        <Button @click="resetSelection">取消选择</Button>
+      </template>
+      <Button v-else :disabled="!rows.length" @click="selecting = true">批量选择</Button>
       <Button type="primary" @click="dialog?.open()"><PlusOutlined /> 添加分段</Button>
     </div>
+    <p v-if="/^https?:\/\//i.test(sourceUrl)">文档地址 <a :href="sourceUrl" target="_blank" rel="noopener noreferrer">{{ sourceUrl }}</a></p>
     <div class="wk-toolbar filters">
       <span class="wk-muted">共 {{ total.toLocaleString() }} 个分段</span>
       <Space :size="6">
@@ -131,8 +178,10 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
       <Empty v-if="!rows.length" :description="applied ? '没有匹配的分段' : '暂无分段'" />
       <div v-else class="grid">
         <Card v-for="item in rows" :key="item.id" hoverable class="paragraph" :class="{ inactive: !item.is_active }"
-          tabindex="0" @click="dialog?.open(item)" @keydown.enter.self="dialog?.open(item)">
+          tabindex="0" @click="activate(item)" @keydown.enter.self="activate(item)">
           <div class="summary">
+            <Checkbox v-if="selecting" :checked="selected.includes(item.id)" aria-label="选择分段"
+              @click.stop @change="activate(item)" />
             <strong :title="item.title">{{ item.title || '—' }}</strong>
             <span @click.stop>
               <Switch :checked="item.is_active" :loading="pending === item.id" size="small" aria-label="启用分段"
@@ -142,7 +191,12 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
           <p>{{ item.content }}</p>
           <div class="summary">
             <span class="wk-muted">{{ item.content.length.toLocaleString() }} 个字符</span>
-            <Tooltip title="删除">
+            <Tooltip v-if="!selecting" title="迁移分段">
+              <Button type="text" size="small" aria-label="迁移分段" @click.stop="move?.open([item.id])">
+                <SwapOutlined />
+              </Button>
+            </Tooltip>
+            <Tooltip v-if="!selecting" title="删除">
               <Button type="text" size="small" danger aria-label="删除分段" @click.stop="remove(item)">
                 <DeleteOutlined />
               </Button>
@@ -154,11 +208,13 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
     <div v-if="rows.length < total" ref="sentinel" class="more">
       <Button type="link" :loading="busy" @click="load()">加载更多</Button>
     </div>
+    <MoveDialog ref="move" :dataset="String(route.params.id)" :document="String(route.params.documentId)" @moved="load(true)" />
     <ParagraphDialog ref="dialog" @saved="saved" />
   </section>
 </template>
 
 <style scoped>
+.heading { flex-wrap: wrap; }
 .heading h2, .summary strong { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .heading h2 { font-size: 20px; margin: 0 auto 0 0; }
 .filters, .summary { display: flex; justify-content: space-between; align-items: center; gap: 14px; }

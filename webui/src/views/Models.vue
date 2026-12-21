@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { Alert, Button, Card, Empty, Form, FormItem, Input, InputPassword, Modal, Popconfirm, Select, Space, Spin, Switch, Tag, message } from 'ant-design-vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Alert, Button, Card, Empty, Form, FormItem, Input, InputPassword, Modal, Popconfirm, Progress, Select, Space, Spin, Switch, Tag, message } from 'ant-design-vue'
 import { PlusOutlined, SearchOutlined } from '@ant-design/icons-vue'
-import { baseModels, deleteModel, listModels, listProviders, modelForm, modelTypes, saveModel } from '@/api/settings'
+import { baseModels, deleteModel, listModels, listProviders, modelForm, modelMeta, modelTypes, saveModel } from '@/api/settings'
 import type { ModelInfo, Field, Provider } from '@/api/settings'
 
 const qianfan = 'model_wenxin_provider'
+const ollama = 'model_ollama_provider'
 const models = ref<ModelInfo[]>([])
 const providers = ref<Provider[]>()
 const filter = ref('')
@@ -33,6 +34,36 @@ const baseOptions = computed(() => names.value?.map(({ name, desc }) => ({
 })))
 const visible = computed(() => models.value.filter(m => m.name.toLowerCase().includes(filter.value.toLowerCase())))
 let revision = 0
+const downloading = computed(() => models.value.filter(row => row.status === 'DOWNLOAD'))
+let timer: number | undefined
+let stopped = false
+let polling = false
+
+/** 有下载任务时才轮询，等待上一轮结束，避免弱网下重复发起请求。 */
+function scheduleProgress() {
+  if (stopped || polling || !downloading.value.length || timer !== undefined) return
+  timer = window.setTimeout(async () => {
+    timer = undefined
+    polling = true
+    try {
+      await Promise.allSettled(downloading.value.map(async row => {
+        const result = await modelMeta(row.id)
+        if (!stopped && models.value.includes(row)) {
+          row.status = result.status
+          row.meta = result.meta
+        }
+      }))
+    } finally {
+      polling = false
+      scheduleProgress()
+    }
+  }, 2500)
+}
+watch(downloading, scheduleProgress)
+onBeforeUnmount(() => {
+  stopped = true
+  window.clearTimeout(timer)
+})
 
 function blank(): ModelInfo {
   return { id: '', name: '', model_type: '', model_name: '', provider: '', is_active: true, credential: {} }
@@ -94,7 +125,7 @@ async function loadFields() {
     if (rev !== revision) return
     fields.value = form
     const previous = draft.value.credential
-    draft.value.credential = Object.fromEntries(form.map(field => [field.field, previous[field.field] || '']))
+    draft.value.credential = Object.fromEntries(form.map(field => [field.field, previous[field.field] ?? field.default_value ?? '']))
   } catch { return } finally { if (rev === revision) loading.value = false }
 }
 function close() {
@@ -110,7 +141,7 @@ async function submit() {
     const model = await saveModel(draft.value)
     models.value = [model, ...models.value.filter(item => item.id !== model.id)]
     close()
-    message.success('模型已保存')
+    message.success(model.status === 'DOWNLOAD' ? '已提交模型下载任务' : '模型已保存')
   } catch { return } finally { saving.value = false }
 }
 async function remove(row: ModelInfo) {
@@ -135,12 +166,27 @@ async function remove(row: ModelInfo) {
       <Empty v-else-if="!visible.length" :description="filter ? '没有匹配的模型' : '暂无模型，请添加模型'" />
       <div class="model-list">
         <Card v-for="model in visible" :key="model.id" :title="model.name">
-          <template #extra><Tag :color="model.is_active ? 'cyan' : 'default'">{{ model.is_active ? '已启用' : '停用' }}</Tag></template>
+          <template #extra>
+            <Tag v-if="model.status === 'DOWNLOAD'" color="processing">下载中</Tag>
+            <Tag v-else-if="model.status === 'ERROR'" color="error">下载失败</Tag>
+            <Tag v-else :color="model.is_active ? 'cyan' : 'default'">{{ model.is_active ? '已启用' : '停用' }}</Tag>
+          </template>
           <p class="wk-muted">{{ providerName(model.provider) }}</p>
           <p>{{ model.model_name }}</p>
+          <template v-if="model.status === 'DOWNLOAD'">
+            <span v-if="!model.meta?.down_model_chunk?.length" class="wk-muted">正在准备模型文件…</span>
+            <div v-for="layer in model.meta?.down_model_chunk" :key="layer.digest">
+              <small>分层 {{ layer.index + 1 }}</small>
+              <Progress :percent="layer.progress" size="small" :status="layer.progress < 100 ? 'active' : 'success'" />
+            </div>
+          </template>
+          <Alert v-else-if="model.status === 'ERROR'" type="error" show-icon
+            :message="model.meta?.message || '下载中断，请检查配置后重试。'" />
           <template #actions>
-            <Button type="link" @click="openForm(model.provider, model)">编辑</Button>
-            <Popconfirm title="确定删除此模型？使用该模型的应用将失去此配置。" @confirm="remove(model)">
+            <Button type="link" :disabled="model.status === 'DOWNLOAD'" @click="openForm(model.provider, model)">
+              {{ model.status === 'ERROR' ? '编辑并重试' : '编辑' }}
+            </Button>
+            <Popconfirm title="确定删除此模型配置？已关联应用的模型需要先解除关联。" @confirm="remove(model)">
               <Button type="link" danger>删除</Button>
             </Popconfirm>
           </template>
@@ -173,10 +219,13 @@ async function remove(row: ModelInfo) {
             :rules="[{ required: field.required, whitespace: true, message: '请填写 ' + field.label }]">
             <InputPassword v-if="field.input_type === 'PasswordInput'" v-model:value="draft.credential[field.field]"
               autocomplete="new-password" :placeholder="draft.id ? '保留原值或输入新密钥' : '请输入密钥'" />
-            <Input v-else v-model:value="draft.credential[field.field]" :placeholder="field.field === 'api_base' ? 'https://资源名.openai.azure.com' : ''" />
+            <Input v-else v-model:value="draft.credential[field.field]" :placeholder="field.field === 'api_base' ?
+              (field.required ? 'https://资源名.openai.azure.com' : '留空使用管理员配置，仅接受已批准的地址') :
+              field.field === 'spark_api_url' ? 'wss://spark-api.xf-yun.com/v3.5/chat' : field.default_value" />
           </FormItem>
           <FormItem label="启用模型"><Switch v-model:checked="draft.is_active" /></FormItem>
-          <p class="wk-muted">保存新的连接配置时，服务器默认向供应商发送简短测试消息，可能产生少量费用。</p>
+          <p v-if="draft.provider === ollama" class="wk-muted">使用管理员配置的 Ollama 服务。尚未安装的模型将在保存后下载，下载完成即可使用。</p>
+          <p v-else class="wk-muted">保存新的连接配置时，服务器默认向供应商发送简短测试消息，可能产生少量费用。</p>
           <div class="operations">
             <Button :disabled="saving" @click="close">取消</Button>
             <Button html-type="submit" type="primary" :loading="saving" :disabled="loading || !fields.length">保存</Button>

@@ -19,7 +19,12 @@ async function connect() {
   profile.value = undefined
   try {
     const access_token = String(route.params.accessToken)
-    const credential = await chatApi<string>('/application/authentication', '', { access_token })
+    const storageKey = 'tinykb.guest.' + access_token
+    // 浏览器隐私模式或第三方 iframe 可能禁用持久化存储，仍允许在当前页对话。
+    let previous = ''
+    try { previous = localStorage.getItem(storageKey) ?? '' } catch { /* 本页独立会话 */ }
+    const credential = await chatApi<string>('/application/authentication', previous, { access_token })
+    try { localStorage.setItem(storageKey, credential) } catch { /* 访客凭证仅保留在内存 */ }
     const app = await chatApi<Application>('/application/profile', credential)
     if (current !== sequence) return
     token.value = credential

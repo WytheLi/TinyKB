@@ -27,6 +27,11 @@ dependencies = [
     "html2text>=2024.2.26",
     "chardet>=5.2,<6",
     "regex>=2024.5",
+    "python-docx>=1.2,<2",
+    "pypdf>=5,<7",
+    "pillow>=11",
+    "openpyxl>=3.1,<4",
+    "websocket-client>=1.8,<2",
 ]
 
 [project.optional-dependencies]

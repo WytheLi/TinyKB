@@ -6,6 +6,11 @@ import { CopyOutlined, DislikeOutlined, LikeOutlined } from '@ant-design/icons-v
 import { api, mergePage, type Page } from '@/api/workspace'
 import { copyText, useJob, type Resource, type ChatRecord, type Paragraph } from '@/api/application'
 import Answer from '@/components/workspace/Answer.vue'
+import SourceList from '@/components/workspace/SourceList.vue'
+import { InputNumber, RadioButton, RadioGroup } from 'ant-design-vue'
+import { exportExcel } from '@/request'
+import { useUserStore } from '@/stores/user'
+import { reportError } from '@/api/workspace'
 
 interface ChatLog {
   id: string
@@ -30,6 +35,23 @@ const ranges = [7, 30, 90, 183].map(value => ({ value, label: value === 183 ? '�
 const { busy, run } = useJob()
 const days = ref(7)
 const keyword = ref('')
+const minStar = ref<number>()
+const minTrample = ref<number>()
+const comparer = ref('and')
+const filterOpen = ref(false)
+const filters = computed(() => ({
+  history_day: days.value, abstract: keyword.value.trim() || undefined,
+  min_star: minStar.value ?? undefined, min_trample: minTrample.value ?? undefined, comparer: comparer.value
+}))
+
+/** 下载当前筛选条件下的所有会话，使用工作区凭证并复用统一错误处理。 */
+function download() {
+  const token = useUserStore().token
+  void run(async () => {
+    try { await exportExcel('对话日志.xlsx', base + '/export', filters.value, { token }) }
+    catch (error) { await reportError(error, token) }
+  })
+}
 const rows = ref<ChatLog[]>([])
 const page = ref(1)
 const pageSize = ref(20)
@@ -45,9 +67,7 @@ const recordBase = computed(() => base + '/' + activeId.value + '/chat_record')
 
 /** 使用同一筛选条件切换对话页，删除当前页最后一条时退回前页。 */
 async function load(next = 1, size = pageSize.value) {
-  const result = await api<Page<ChatLog>>(base + '/' + next + '/' + size, 'GET', undefined, {
-    history_day: days.value, abstract: keyword.value.trim() || undefined
-  })
+  const result = await api<Page<ChatLog>>(base + '/' + next + '/' + size, 'GET', undefined, filters.value)
   rows.value = result.records
   total.value = result.total
   page.value = result.current
@@ -141,7 +161,9 @@ function save(remove = false) {
     const body = { title: title.value, content: content.value }
     const mark = existing.value
     if (mark) {
-      const path = '/dataset/' + mark.dataset_id + '/document/' + mark.document_id + '/paragraph/' + mark.id
+      const path = remove
+        ? recordPath.value + '/dataset/' + mark.dataset_id + '/document_id/' + mark.document_id + '/improve/' + mark.id
+        : '/dataset/' + mark.dataset_id + '/document/' + mark.document_id + '/paragraph/' + mark.id
       await api(path, remove ? 'DELETE' : 'PUT', remove ? undefined : body)
       if (remove) current.improve_paragraph_id_list = current.improve_paragraph_id_list?.filter(id => id !== mark.id)
     } else {
@@ -163,7 +185,18 @@ onMounted(() => run(() => load()))
       <div class="wk-toolbar">
         <Select v-model:value="days" :options="ranges" :disabled="busy" style="width:128px" @change="run(() => load())" />
         <InputSearch v-model:value="keyword" allow-clear :disabled="busy" placeholder="搜索摘要" style="width:220px" @search="run(() => load())" />
+        <Button @click="filterOpen = !filterOpen">反馈筛选</Button>
+        <Button :loading="busy" @click="download">导出日志</Button>
       </div>
+    </div>
+    <div v-if="filterOpen" class="wk-toolbar" style="margin-bottom: 16px">
+      <label>赞同 ≥ <InputNumber v-model:value="minStar" :min="0" :precision="0" /></label>
+      <RadioGroup v-model:value="comparer">
+        <RadioButton value="and">且</RadioButton><RadioButton value="or">或</RadioButton>
+      </RadioGroup>
+      <label>反对 ≥ <InputNumber v-model:value="minTrample" :min="0" :precision="0" /></label>
+      <Button type="primary" :disabled="busy" @click="run(() => load())">筛选</Button>
+      <Button :disabled="busy" @click="minStar = undefined; minTrample = undefined; comparer = 'and'; run(() => load())">重置</Button>
     </div>
     <Table :columns="columns" :data-source="rows" :custom-row="clickableRow" row-key="id" :loading="busy" :pagination="false" :scroll="{ x: 860 }">
       <template #bodyCell="{ column, record, index }">
@@ -188,8 +221,11 @@ onMounted(() => run(() => load()))
       <Empty v-if="!records.length" description="暂无提问" />
       <article v-for="row in records" :key="row.id">
         <h3 class="wk-text">{{ row.problem_text }}</h3>
+        <p v-if="row.padding_problem_text" class="wk-muted">优化后问题　{{ row.padding_problem_text }}</p>
         <Answer :text="row.answer_text" />
         <div class="wk-toolbar">
+          <SourceList v-if="row.paragraph_list?.length" :record="row" />
+          <span v-if="row.run_time != null" class="wk-muted">{{ row.run_time.toFixed(2) }} 秒</span>
           <span class="wk-muted">{{ (row.message_tokens || 0) + (row.answer_tokens || 0) }} tokens</span>
           <Tag v-if="row.vote_status === '0'" color="green">赞同</Tag>
           <Tag v-if="row.vote_status === '1'">反对</Tag>

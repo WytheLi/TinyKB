@@ -34,7 +34,7 @@ class ListQueryTests(APITestCase):
         dataset = Dataset.objects.create(user=self.owner, name=f'知识库{index}')
         document = Document.objects.create(dataset=dataset, name='说明', char_length=12)
         paragraph = Paragraph.objects.create(dataset=dataset, document=document, content=f'分段{index}')
-        Problem.objects.create(dataset=dataset, document=document, paragraph=paragraph, content=f'问题{index}')
+        paragraph.problems.add(Problem.objects.create(dataset=dataset, content=f'问题{index}'))
         app.datasets.add(dataset)
         ApplicationApiKey.objects.create(application=self.app, user=self.owner)
         record = ChatRecord.objects.create(

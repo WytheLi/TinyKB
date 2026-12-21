@@ -161,7 +161,7 @@ def parse_page(html, url, selector):
     return title, converter.handle('\n'.join(str(item) for item in sections)).strip(), links
 
 
-def collect(meta, *, single=False):
+def collect(meta, *, single=False, deadline=None):
     """按链接层级去重，正文选择器不限制从导航栏发现的站内链接。"""
     from .splitting import split_text
 
@@ -172,7 +172,7 @@ def collect(meta, *, single=False):
     queue = deque([(root, '', 0)])
     visited = {root}
     pages = {}
-    deadline = monotonic() + 40
+    deadline = deadline or monotonic() + 40
     while queue and len(pages) < settings.WEB_SYNC_MAX_PAGES:
         url, caption, depth = queue.popleft()
         final, html = download(url, deadline)
@@ -212,7 +212,7 @@ def store_pages(dataset, pages, user, *, complete=False):
         documents = dataset.documents.select_for_update().filter(type=Type.WEB)
         # 旧文档的入口可能没有末尾斜杠，按同一规则匹配并保留原文档标识。
         existing = {site_url(doc.meta['source_url']): doc for doc in documents if doc.meta.get('source_url')}
-    create_documents(dataset, pages.values(), user, existing=existing)
+    return create_documents(dataset, pages.values(), user, existing=existing)
 
 
 def create_web(data, user):
@@ -252,4 +252,50 @@ def refresh_web(document, user):
 
     pages = collect(document.meta, single=True)
     replace_paragraphs(document, next(iter(pages.values()))['paragraphs'], user)
+    return True
+
+
+def import_urls(dataset, data, user):
+    """仅访问用户列出的链接，共用整批超时上限，重定向至同一地址时去重。"""
+    pages = {}
+    deadline = monotonic() + 40
+    for url in data['source_url_list']:
+        meta = {'source_url': url, 'selector': data.get('selector') or ''}
+        pages.update(collect(meta, single=True, deadline=deadline))
+    with transaction.atomic():
+        current = Dataset.objects.select_for_update().get(pk=dataset.pk)
+        return store_pages(current, pages, user)
+
+
+def refresh_many(dataset, ids, user):
+    """先完成所有网络请求，再检查文档归属和选择器并批量替换，避免部分刷新。"""
+    from apps.embedding.services import reindex
+
+    from .batch import selected
+    from .services import create_documents
+
+    documents = selected(dataset.documents.all(), ids, lock=False)
+    pages = {}
+    existing = {}
+    deadline = monotonic() + 40
+    for document in documents:
+        if document.type == Type.WEB:
+            url = site_url(document.meta.get('source_url'))
+            if len(pages) >= settings.WEB_SYNC_MAX_PAGES:
+                raise ValidationError('本次同步的网页数量过多，请分批操作')
+            if url in pages:
+                raise ValidationError('多个文档使用了相同的来源地址，请分别同步')
+            page = next(iter(collect(document.meta, single=True, deadline=deadline).values()))
+            page['meta'] = document.meta
+            pages[url] = page
+            existing[url] = document
+    with transaction.atomic():
+        current = selected(dataset.documents.all(), ids)
+        if any(a.meta != b.meta or a.type != b.type for a, b in zip(documents, current, strict=True)):
+            raise ValidationError('同步配置已变更，请重试')
+        if pages:
+            create_documents(dataset, pages.values(), user, existing=existing)
+        files = [item.pk for item in current if item.type == Type.BASE]
+        if files:
+            reindex(dataset.paragraphs.filter(document_id__in=files).select_for_update().order_by('pk'))
     return True

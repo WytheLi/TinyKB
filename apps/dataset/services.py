@@ -25,6 +25,7 @@ from .models import Dataset
 from .models import Document
 from .models import Paragraph
 from .models import Problem
+from .models import ProblemParagraphMapping
 from .models import Status
 from .models import Type
 
@@ -77,18 +78,32 @@ def dataset_data(dataset, user=None, *, include_documents=False):
 
 def document_data(document):
     """返回文档的导入状态、长度及段落总数。"""
-    result = fields(document, 'name', 'dataset_id', 'char_length', 'status', 'is_active', 'type', 'meta')
+    result = fields(
+        document,
+        'name',
+        'dataset_id',
+        'char_length',
+        'status',
+        'is_active',
+        'type',
+        'meta',
+        'hit_handling_method',
+        'directly_return_similarity',
+    )
     result['paragraph_count'] = (
         document.paragraph_count if hasattr(document, 'paragraph_count') else document.paragraphs.count()
     )
     return result
 
 
-def problem_data(problem):
-    """问题携带命中和反馈计数。"""
-    return fields(
-        problem, 'dataset_id', 'document_id', 'paragraph_id', 'content', 'hit_num', 'star_num', 'trample_num'
-    )
+def problem_data(problem, paragraph=None):
+    """问题库返回关联数量，段落内查询兼容原来的文档和段落编号。"""
+    data = fields(problem, 'dataset_id', 'content', 'hit_num', 'star_num', 'trample_num')
+    if paragraph:
+        data.update(document_id=str(paragraph.document_id), paragraph_id=str(paragraph.pk))
+    if hasattr(problem, 'paragraph_count'):
+        data['paragraph_count'] = problem.paragraph_count
+    return data
 
 
 def paragraph_data(paragraph):
@@ -106,7 +121,7 @@ def paragraph_data(paragraph):
             'star_num',
             'trample_num',
         ),
-        'problem_list': [problem_data(problem) for problem in paragraph.problems.all()],
+        'problem_list': [problem_data(problem, paragraph) for problem in paragraph.problems.all()],
     }
 
 
@@ -168,19 +183,53 @@ def delete_dataset(dataset):
     dataset.delete()
 
 
-def new_problem(paragraph, data, user):
-    """支持标注传入的问题字符串及文档导入传入的问题对象。"""
-    content = data if isinstance(data, str) else data['content']
-    if not 1 <= len(content.strip()) <= 256:
+def question_text(item):
+    """统一校验标注中的问题字符串和导入中的问题对象。"""
+    value = (item if isinstance(item, str) else item['content']).strip()
+    if not 1 <= len(value) <= 256:
         raise ValidationError('关联问题应包含 1 到 256 个字符')
-    return Problem(
-        paragraph=paragraph,
-        document_id=paragraph.document_id,
-        dataset_id=paragraph.dataset_id,
-        content=content.strip(),
-        created_by=user,
-        updated_by=user,
+    return value
+
+
+def resolve_problems(dataset_id, items, user):
+    """同库同名问题只写入一次；冲突时重新查询已提交的编号，避免生成悬空的关系。"""
+    names = dict.fromkeys(question_text(item) for item in items)
+    if not names:
+        return {}
+    Problem.objects.bulk_create(
+        [Problem(dataset_id=dataset_id, content=name, created_by=user, updated_by=user) for name in names],
+        ignore_conflicts=True,
+        batch_size=200,
     )
+    return {
+        item.content: item
+        for batch in batched(names, 500)
+        for item in Problem.objects.filter(dataset_id=dataset_id, content__in=batch)
+    }
+
+
+def link_rows(paragraphs, user):
+    """同一批次共用问题查询，按段落去重，保留每个问题独立的命中来源。"""
+    if not paragraphs:
+        return
+    dataset_id = paragraphs[0][0].dataset_id
+    problems = resolve_problems(dataset_id, (item for _, items in paragraphs for item in items), user)
+    links = []
+    vectors = []
+    for paragraph, items in paragraphs:
+        related = {}
+        for item in items:
+            problem = problems[question_text(item)]
+            if isinstance(item, dict) and item.get('id') and item['id'] != problem.pk:
+                raise ValidationError('问题编号与当前知识库中的内容不匹配')
+            related[problem.pk] = problem
+        links.extend(
+            ProblemParagraphMapping(paragraph=paragraph, problem=problem, created_by=user, updated_by=user)
+            for problem in related.values()
+        )
+        vectors.extend(index_rows(paragraph, related.values()))
+    ProblemParagraphMapping.objects.bulk_create(links, batch_size=200)
+    Embedding.objects.bulk_create(vectors, batch_size=100)
 
 
 def insert_paragraphs(document_rows, user):
@@ -188,8 +237,6 @@ def insert_paragraphs(document_rows, user):
     paragraphs = []
     for batch in batched(document_rows, 100):
         current = []
-        problems = []
-        vectors = []
         for document, row in batch:
             paragraph = Paragraph(
                 dataset_id=document.dataset_id,
@@ -201,15 +248,10 @@ def insert_paragraphs(document_rows, user):
                 created_by=user,
                 updated_by=user,
             )
-            related = [new_problem(paragraph, item, user) for item in row.get('problem_list', [])]
-            current.append(paragraph)
-            problems.extend(related)
-            vectors.extend(index_rows(paragraph, related))
-        # UUID 已在内存分配，按外键依赖顺序写入，无需逐段取回主键。
-        Paragraph.objects.bulk_create(current)
-        Problem.objects.bulk_create(problems, batch_size=200)
-        Embedding.objects.bulk_create(vectors, batch_size=100)
-        paragraphs.extend(current)
+            current.append((paragraph, row.get('problem_list', [])))
+        created = Paragraph.objects.bulk_create([p for p, _ in current])
+        link_rows(current, user)
+        paragraphs.extend(created)
     return paragraphs
 
 
@@ -238,6 +280,9 @@ def create_documents(dataset, items, user=None, *, existing=None):
             document = Document(
                 dataset=dataset, name=data['name'], type=data.get('type') or Type.BASE, created_by=user
             )
+            for key in ('hit_handling_method', 'directly_return_similarity'):
+                if key in data:
+                    setattr(document, key, data[key])
             created.append(document)
         else:
             # 保留人工修改的名称、启用状态及文档编号。
@@ -295,34 +340,57 @@ def create_paragraph(document, data, user=None):
 
 @transaction.atomic
 def delete_paragraph(paragraph, user):
-    """删除一段及其问题和向量，并更新文档长度。"""
+    """删除一段及其问题关联和向量，并更新文档长度。"""
     document = Document.objects.select_for_update().get(pk=paragraph.document_id)
     paragraph.delete()
     update_document(document, user)
 
 
 def replace_problems(paragraph, items, user):
-    """先校验全部问题归属，再分别批量增删改，原位保留已有问题的计数。"""
+    """保留原问题编号及计数，编辑共享问题时同步重建所有关联段落的索引。"""
     current = {problem.pk: problem for problem in paragraph.problems.select_for_update()}
-    created = []
     changed = []
     now = timezone.now()
+    names = set()
     for item in items:
+        content = question_text(item)
+        if content in names:
+            raise ValidationError('同一段落不能重复关联相同问题')
+        names.add(content)
         if isinstance(item, dict) and item.get('id'):
             existing = current.pop(item['id'], None)
             if existing is None:
                 raise ValidationError('问题编号重复或不属于当前段落')
-            if existing.content != item['content']:
-                existing.content = item['content']
+            if existing.content != content:
+                existing.content = content
                 existing.updated_by = user
                 existing.updated_at = now
                 changed.append(existing)
-        else:
-            created.append(new_problem(paragraph, item, user))
+
+    if changed:
+        # 段落编辑时改为库中已有的提问，直接关联原问题，不覆盖或合并其他段落的反馈。
+        existing = set(
+            Problem.objects.filter(
+                dataset_id=paragraph.dataset_id, content__in=[p.content for p in changed]
+            ).values_list('content', flat=True)
+        )
+        changed = [item for item in changed if item.content not in existing]
+        Problem.objects.bulk_update(changed, ['content', 'updated_by', 'updated_at'], batch_size=100)
+    problems = resolve_problems(paragraph.dataset_id, items, user)
+    links = ProblemParagraphMapping.objects.filter(paragraph=paragraph)
+    links.exclude(problem__in=problems.values()).delete()
+    ProblemParagraphMapping.objects.bulk_create(
+        [
+            ProblemParagraphMapping(paragraph=paragraph, problem=item, created_by=user, updated_by=user)
+            for item in problems.values()
+        ],
+        ignore_conflicts=True,
+        batch_size=200,
+    )
     if current:
-        paragraph.problems.filter(pk__in=current).delete()
-    Problem.objects.bulk_update(changed, ['content', 'updated_by', 'updated_at'], batch_size=100)
-    Problem.objects.bulk_create(created, batch_size=200)
+        # 保留旧编辑接口清理孤立项的语义；独立的解除关联接口始终保留问题库条目。
+        Problem.objects.filter(pk__in=current, paragraphs=None).delete()
+    return [item.pk for item in changed]
 
 
 @transaction.atomic
@@ -336,8 +404,10 @@ def edit_paragraph(paragraph, data, user):
     paragraph.updated_by = user
     paragraph.save(update_fields=['title', 'content', 'is_active', 'updated_by', 'updated_at'])
     if 'problem_list' in data:
-        replace_problems(paragraph, data['problem_list'], user)
-    if {'content', 'title', 'problem_list'} & data.keys():
+        changed = replace_problems(paragraph, data['problem_list'], user)
+        related = ProblemParagraphMapping.objects.filter(problem_id__in=changed).values('paragraph_id')
+        reindex(Paragraph.objects.filter(Q(pk=paragraph.pk) | Q(pk__in=related)))
+    elif {'content', 'title'} & data.keys():
         reindex([paragraph])
     update_document(document, user)
     return paragraph
@@ -347,7 +417,9 @@ def edit_paragraph(paragraph, data, user):
 def create_problem(paragraph, data, user):
     """新增问题后同步更新段落检索索引。"""
     paragraph = Paragraph.objects.select_for_update().get(pk=paragraph.pk)
-    problem = new_problem(paragraph, data, user)
-    problem.save()
+    problem = resolve_problems(paragraph.dataset_id, [data], user)[question_text(data)]
+    if data.get('id') and data['id'] != problem.pk:
+        raise ValidationError('问题不存在或与当前知识库中的内容不匹配')
+    paragraph.problems.add(problem, through_defaults={'created_by': user, 'updated_by': user})
     reindex([paragraph])
     return problem

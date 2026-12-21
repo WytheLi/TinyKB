@@ -7,6 +7,22 @@ export interface User {
   id: string | number
   username: string
   email: string
+  role?: 'ADMIN' | 'USER' | 'SESSION'
+  must_change_password?: boolean
+  nick_name?: string
+  phone?: string
+  is_active?: boolean
+  date_joined?: string
+}
+
+/** 公开配置只用于控制登录入口和显示版本，最终授权由后端完成。 */
+export async function systemProfile() {
+  return (await get<{ version: string; allow_registration: boolean }>('/profile')).data
+}
+
+/** 首次登录只用当前的临时密码会话换取正式密码。 */
+export function initialPassword(token: string, passwords: PasswordPair) {
+  return request<boolean>('/current/initial_password', passwords, token)
 }
 
 /** 登录凭证，username 也可填写邮箱。 */

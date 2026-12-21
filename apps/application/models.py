@@ -19,6 +19,27 @@ def new_api_key():
     return 'application-' + token_urlsafe(32)
 
 
+def default_dataset_setting():
+    """每个应用独立持有检索参数，避免 JSON 字段共享可变对象。"""
+    return {
+        'top_n': 3,
+        'similarity': 0.6,
+        'max_paragraph_char_number': 5000,
+        'search_mode': 'embedding',
+        'no_references_setting': {'status': 'ai_questioning', 'value': '{question}'},
+    }
+
+
+def default_model_setting():
+    """提示词只替换明确约定的两个变量，避免破坏用户示例中的 JSON。"""
+    return {
+        'prompt': '已知信息：\n{data}\n回答要求：\n'
+        '请基于资料使用与问题相同的语言回答，不要提及 <data> 标签。'
+        '未找到相关信息时请说明并建议咨询技术支持或查阅官方文档。'
+        '使用 Markdown 排版，完整保留相关图片、链接和代码。\n问题：\n{question}'
+    }
+
+
 class ApplicationEntity(BaseModel):
     """应用及其关联记录都使用与用户主键无关的 UUID。"""
 
@@ -35,7 +56,11 @@ class Application(ApplicationEntity):
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     name = models.CharField(max_length=128)
-    desc = models.CharField(max_length=128, default='', blank=True)
+    desc = models.CharField(max_length=512, default='', blank=True)
+    icon = models.CharField(max_length=256, default='', blank=True)
+    dataset_setting = models.JSONField(default=default_dataset_setting)
+    model_setting = models.JSONField(default=default_model_setting)
+    problem_optimization = models.BooleanField(default=False)
     prologue = models.CharField(max_length=1024, default='', blank=True)
     example = models.JSONField(default=list, blank=True)
     dialogue_number = models.PositiveSmallIntegerField(default=0)
@@ -71,6 +96,8 @@ class ApplicationApiKey(ApplicationEntity):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
     secret_key = models.CharField(max_length=128, default=new_api_key, unique=True)
     is_active = models.BooleanField(default=True)
+    allow_cross_domain = models.BooleanField(default=False)
+    cross_domain_list = models.JSONField(default=list, blank=True)
 
     class Meta:
         """列表中最近创建的密钥排在最前。"""
@@ -85,6 +112,10 @@ class ApplicationAccessToken(BaseModel):
     application = models.OneToOneField(Application, primary_key=True, on_delete=models.CASCADE)
     access_token = models.CharField(max_length=128, default=new_access_token, unique=True)
     is_active = models.BooleanField(default=True)
+    access_num = models.PositiveIntegerField(default=100)
+    white_active = models.BooleanField(default=False)
+    white_list = models.JSONField(default=list, blank=True)
+    show_source = models.BooleanField(default=False)
 
     class Meta:
         """每个应用仅有一条公开访问配置。"""
@@ -92,11 +123,27 @@ class ApplicationAccessToken(BaseModel):
         db_table = 'application_access_token'
 
 
+class ApplicationPublicAccessClient(ApplicationEntity):
+    """公开访问者独立计费，首次使用日期用于统计新增用户。"""
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE)
+    access_num = models.PositiveIntegerField(default=0)
+    intraday_access_num = models.PositiveIntegerField(default=0)
+    access_day = models.DateField(null=True)
+
+    class Meta:
+        """按应用和创建日期查询访问趋势。"""
+
+        db_table = 'application_public_access_client'
+        indexes = [models.Index(fields=['application', 'created_at'], name='app_client_time_idx')]
+
+
 class Chat(ApplicationEntity):
     """首次回答完成后持久化会话，未使用的会话只占用 Redis。"""
 
     application = models.ForeignKey(Application, on_delete=models.CASCADE)
-    abstract = models.CharField(max_length=256)
+    abstract = models.CharField(max_length=1024)
+    client_id = models.UUIDField(null=True)
     participant = models.CharField(max_length=96)
 
     class Meta:
@@ -124,6 +171,9 @@ class ChatRecord(ApplicationEntity):
     answer_text = models.TextField()
     message_tokens = models.PositiveIntegerField(default=0)
     answer_tokens = models.PositiveIntegerField(default=0)
+    details = models.JSONField(default=dict, blank=True)
+    run_time = models.FloatField(default=0)
+    const = models.PositiveIntegerField(default=0)
     vote_status = models.CharField(max_length=2, choices=VoteChoices.choices, default=VoteChoices.UN_VOTE)
     dataset = models.ForeignKey('dataset.Dataset', on_delete=models.SET_NULL, null=True)
     paragraph = models.ForeignKey('dataset.Paragraph', on_delete=models.SET_NULL, null=True)

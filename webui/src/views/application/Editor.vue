@@ -3,20 +3,29 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Button, Checkbox, Form, FormItem, Input, Modal, Select, Spin, Switch, Tag, Textarea, message } from 'ant-design-vue'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons-vue'
-import { useJob, type Application, type AppInput, type Resource } from '@/api/application'
+import { defaultPrompt, defaultRetrieval, useJob, type Application, type AppInput, type Resource } from '@/api/application'
 import { listModels, type ModelInfo } from '@/api/settings'
 import { api } from '@/api/workspace'
 import ChatPanel from '@/components/workspace/ChatPanel.vue'
+import RetrievalDialog from './RetrievalDialog.vue'
 
 const id = useRoute().params.id as string | undefined
 const router = useRouter()
 const { run, busy } = useJob()
 const form = reactive<AppInput>({
   name: '', desc: '', model_id: null, prologue: '', example: ['', ''],
-  dataset_id_list: [], multiple_rounds_dialogue: false
+  dataset_id_list: [], multiple_rounds_dialogue: false, problem_optimization: false,
+  model_setting: { prompt: defaultPrompt }, dataset_setting: defaultRetrieval()
 })
 const datasets = ref<Resource[]>([])
 const models = ref<ModelInfo[]>([])
+// 已绑定的停用或下载中模型保留名称，避免保存其他设置时意外切换模型。
+const modelOptions = computed(() => models.value.map(model => {
+  const status = !model.is_active ? '已停用'
+    : model.status === 'DOWNLOAD' ? '下载中'
+    : model.status === 'ERROR' ? '下载失败' : ''
+  return { value: model.id, label: model.provider + ' · ' + model.name + (status ? '（' + status + '）' : ''), disabled: !!status }
+}))
 // 空选项在组件中为 undefined，后端使用 null 表示只检索知识库。
 const selectedModel = computed({
   get: () => form.model_id ?? undefined,
@@ -32,9 +41,11 @@ const selectedRows = computed(() => datasets.value.filter(row => form.dataset_id
 /** 编辑已有应用时仅展示当前用户和应用所有者均可使用的知识库。 */
 async function loadSources() {
   const path = id ? '/application/' + id + '/list_dataset' : '/dataset'
-  const [available, options] = await Promise.all([api<Resource[]>(path), listModels()])
+  const [available, options] = await Promise.all([
+    api<Resource[]>(path), id ? api<ModelInfo[]>('/application/' + id + '/model') : listModels()
+  ])
   datasets.value = available
-  models.value = options.filter(model => model.is_active)
+  models.value = options.filter(model => (model.model_type ?? 'LLM') === 'LLM')
 }
 
 /** 不把只读的所有者、创建时间等详情字段回写。 */
@@ -47,6 +58,10 @@ function initialize() {
       form.desc = app.desc ?? ''
       form.model_id = app.model_id
       form.multiple_rounds_dialogue = app.multiple_rounds_dialogue
+      form.model_setting = app.model_setting ?? { prompt: defaultPrompt }
+      form.dataset_setting = app.dataset_setting ?? defaultRetrieval()
+      form.problem_optimization = app.problem_optimization ?? false
+      form.icon = app.icon
       form.prologue = app.prologue ?? ''
       form.dataset_id_list = app.dataset_id_list
       // 默认至少显示两个输入框，编辑时保留接口返回的全部示例。
@@ -87,17 +102,28 @@ onMounted(initialize)
           <Input v-model:value="form.name" placeholder="请输入应用名称" :maxlength="128" show-count />
         </FormItem>
         <FormItem label="应用描述">
-          <Textarea v-model:value="form.desc" placeholder="介绍应用的用途和适用场景" :maxlength="128" :rows="2" show-count />
+          <Textarea v-model:value="form.desc" placeholder="介绍应用的用途和适用场景" :maxlength="512" :rows="2" show-count />
         </FormItem>
         <FormItem label="选择模型">
           <div class="wk-toolbar">
             <Select v-model:value="selectedModel" style="flex:1;min-width:180px" allow-clear placeholder="不选模型时直接返回知识库原文"
-              :options="models.map(m => ({ value: m.id, label: m.provider + ' · ' + m.name }))" />
+              :options="modelOptions" />
             <Button title="刷新模型和知识库" @click="run(loadSources)"><ReloadOutlined /></Button>
             <RouterLink to="/template" target="_blank"><PlusOutlined /> 添加模型</RouterLink>
           </div>
         </FormItem>
-        <FormItem label="多轮对话"><Switch v-model:checked="form.multiple_rounds_dialogue" /></FormItem>
+        <FormItem label="提示词" :name="['model_setting', 'prompt']"
+          :rules="[{ required: true, whitespace: true, message: '请输入提示词' }]">
+          <Textarea v-model:value="form.model_setting.prompt" :maxlength="2048" :rows="5" show-count placeholder="请输入提示词" />
+          <div class="wk-between">
+            <small class="wk-muted">{data} 为检索资料，{question} 为用户问题</small>
+            <Button type="link" size="small" @click="form.model_setting.prompt = defaultPrompt">恢复默认</Button>
+          </div>
+        </FormItem>
+        <FormItem label="多轮对话"><Switch v-model:checked="form.multiple_rounds_dialogue" /> 保留最近三轮问答</FormItem>
+        <FormItem label="问题优化">
+          <Switch v-model:checked="form.problem_optimization" /> 由模型结合上下文补全问题后检索
+        </FormItem>
         <FormItem label="关联知识库">
           <div class="wk-toolbar">
             <Tag v-for="row in selectedRows" :key="row.id" closable color="cyan"
@@ -105,9 +131,13 @@ onMounted(initialize)
             <Button type="dashed" @click="selected = [...form.dataset_id_list]; choosing = true; filter = ''">
               <PlusOutlined /> 添加关联知识库
             </Button>
+            <RetrievalDialog v-model="form.dataset_setting" />
           </div>
         </FormItem>
-        <FormItem label="开场白"><Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="1024" /></FormItem>
+        <FormItem label="开场白">
+          <Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="1024" :rows="4" />
+          <small class="wk-muted">支持 Markdown。以「- 」开头的一行会成为可点击的提问。</small>
+        </FormItem>
         <FormItem label="示例">
           <div class="wk-stack">
             <Input v-for="(_, index) in form.example" :key="index" v-model:value="form.example[index]" :maxlength="256" :placeholder="'用户提问示例 ' + (index + 1)" />
@@ -120,7 +150,7 @@ onMounted(initialize)
       </Form>
       <section class="wk-panel preview">
         <h3>调试预览</h3>
-        <ChatPanel :config="form" />
+        <ChatPanel :config="form" :preview-id="id" />
       </section>
     </div>
   </Spin>

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Button, Checkbox, Drawer, Empty, InputSearch, List, ListItem, Modal, Popconfirm, Space, Table, Tabs, TabPane, Tag, message } from 'ant-design-vue'
+import { Button, Checkbox, Drawer, Empty, Input, InputSearch, List, ListItem, Modal, Popconfirm, Space, Table, Tabs, TabPane, Tag, message } from 'ant-design-vue'
 import { UserAddOutlined } from '@ant-design/icons-vue'
 import { invite, listMembers, permissions, removeMember, searchPeople, updatePermissions } from '@/api/settings'
 import type { Grant, Kind, Matrix, Member, Operation, Person } from '@/api/settings'
@@ -8,6 +8,8 @@ import { useUserStore } from '@/stores/user'
 
 const session = useUserStore()
 const rows = ref<Member[]>([])
+const memberFilter = ref('')
+const filteredMembers = computed(() => rows.value.filter(row => row.username.toLowerCase().includes(memberFilter.value.trim().toLowerCase())))
 const busy = ref(false)
 const saving = ref(false)
 const adding = ref(false)
@@ -19,7 +21,10 @@ const kind = ref<Kind>('DATASET')
 const grants = ref<Matrix>({ DATASET: [], APPLICATION: [] })
 const tabs: Record<Kind, string> = { DATASET: '数据集', APPLICATION: '应用' }
 const operations: Record<Operation, string> = { MANAGE: '管理', USE: '使用' }
-const current = computed(() => grants.value[kind.value])
+const resourceFilter = ref('')
+// 批量操作只作用于筛选结果，提交时保留另一标签和隐藏资源的勾选状态。
+const current = computed(() => grants.value[kind.value].filter(row =>
+  row.name.toLowerCase().includes(resourceFilter.value.trim().toLowerCase())))
 const columns = [
   { title: '用户名', dataIndex: 'username' }, { title: '邮箱', dataIndex: 'email' },
   { title: '角色', key: 'role' }, { title: '操作', key: 'actions', width: 190 }
@@ -62,6 +67,7 @@ function remove(row: Member) {
 function configure(row: Member) {
   void run(async () => {
     grants.value = await permissions(row.id)
+    resourceFilter.value = ''
     kind.value = 'DATASET'
     member.value = row
   })
@@ -90,11 +96,12 @@ function applyGrants() {
   <section class="wk-panel">
     <div class="wk-toolbar">
       <strong>团队成员 · {{ rows.length }}</strong>
-      <Button type="primary" style="margin-left:auto" @click="term = ''; chosen = []; results = undefined; adding = true">
+      <Input v-model:value="memberFilter" placeholder="搜索用户名" allow-clear style="width: 180px; margin-left: auto" />
+      <Button type="primary" @click="term = ''; chosen = []; results = undefined; adding = true">
         <UserAddOutlined /> 添加成员
       </Button>
     </div>
-    <Table :columns="columns" row-key="id" :data-source="rows" :loading="busy" :scroll="{ x: 620 }" :pagination="{ hideOnSinglePage: true }">
+    <Table :columns="columns" row-key="id" :data-source="filteredMembers" :loading="busy" :scroll="{ x: 620 }" :pagination="{ hideOnSinglePage: true }">
       <template #bodyCell="{ column, record }">
         <Tag v-if="column.key === 'role'" :color="record.type === 'manage' ? 'cyan' : undefined">
           {{ record.type === 'manage' ? '所有者' : '成员' }}
@@ -122,10 +129,11 @@ function applyGrants() {
       <Tag v-for="(person, index) in chosen" :key="person.id" closable @close="chosen.splice(index, 1)">{{ person.username }}</Tag>
     </Modal>
     <Drawer :open="!!member" :title="member?.username + ' 的权限'" :width="540" @close="member = undefined">
-      <Tabs v-model:active-key="kind">
+      <Tabs v-model:active-key="kind" @change="resourceFilter = ''">
         <TabPane v-for="(label, key) in tabs" :key="key" :tab="label" />
       </Tabs>
-      <Empty v-if="!current.length" :description="'暂无' + tabs[kind]" />
+      <Input v-model:value="resourceFilter" :placeholder="'搜索' + tabs[kind] + '名称'" allow-clear style="margin-bottom: 12px" />
+      <Empty v-if="!current.length" :description="resourceFilter ? '没有匹配的资源' : '暂无' + tabs[kind]" />
       <template v-else>
         <div class="grant heading">
           <span>资源名称</span>
@@ -151,7 +159,7 @@ function applyGrants() {
 </template>
 
 <style scoped>
-.wk-toolbar { margin-bottom: 18px; }
+.wk-toolbar { margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }
 .grant { display: grid; grid-template-columns: minmax(0,1fr) 76px 76px; border-bottom: 1px solid #eef1f3; padding: 14px 8px; overflow-wrap: anywhere; }
 .heading { background: #f6f9f8; }
 </style>

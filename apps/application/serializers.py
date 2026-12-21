@@ -1,7 +1,13 @@
 """应用和会话请求的字段约束，以及对外返回的数据结构。"""
 
+import re
+from urllib.parse import urlsplit
+
 from rest_framework import serializers
 
+from apps.embedding.models import SearchMode
+from apps.embedding.serializers import SearchInput
+from apps.setting.serializers import ModelMetaSerializer
 from core.serializers import SimilarityField
 
 from .models import Application
@@ -12,19 +18,92 @@ from .models import ChatRecord
 from .models import VoteChoices
 
 
+class ApplicationModelSerializer(ModelMetaSerializer):
+    """应用编辑页只需要模型身份、启停状态和安全的下载进度。"""
+
+    meta = serializers.SerializerMethodField()
+
+    def get_meta(self, model) -> dict:
+        """不透传模型配置、供应商报错或本地服务路径。"""
+        if model.status == 'ERROR':
+            return {'message': '模型下载失败，请联系模型所有者重试'}
+        if model.status != 'DOWNLOAD':
+            return {}
+        layers = model.meta.get('down_model_chunk', [])
+        return {
+            'down_model_chunk': [
+                {key: layer[key] for key in ('digest', 'index', 'progress', 'status') if key in layer}
+                for layer in layers
+                if isinstance(layer, dict)
+            ]
+        }
+
+    class Meta(ModelMetaSerializer.Meta):
+        """模型凭据和用户信息不属于应用模型列表。"""
+
+        fields = (*ModelMetaSerializer.Meta.fields, 'is_active')
+
+
+class NoReferences(serializers.Serializer):
+    """没有检索到分段时，可询问模型或直接返回预设答案。"""
+
+    status = serializers.ChoiceField(choices=['ai_questioning', 'designated_answer'])
+    value = serializers.CharField(max_length=4096)
+
+
+class RetrievalSettings(serializers.Serializer):
+    """应用和临时会话共用的检索参数。"""
+
+    top_n = serializers.IntegerField(min_value=1, max_value=100)
+    similarity = SimilarityField(max_value=2)
+    max_paragraph_char_number = serializers.IntegerField(min_value=500, max_value=10000)
+    search_mode = serializers.ChoiceField(choices=SearchMode.choices)
+    no_references_setting = NoReferences()
+
+    def validate(self, attrs):
+        """混合检索的总分可达 2，其他检索方式最高为 1。"""
+        if attrs.get('search_mode') != 'blend' and attrs.get('similarity', 0) > 1:
+            raise serializers.ValidationError('当前检索模式的相似度不能超过 1')
+        return attrs
+
+
+class ModelSettings(serializers.Serializer):
+    """保留用户提示词中的换行和自定义格式。"""
+
+    prompt = serializers.CharField(max_length=2048)
+
+
 class SourceInput(serializers.Serializer):
     """临时会话与持久应用共用的数据源配置。"""
 
     model_id = serializers.UUIDField(required=False, allow_null=True)
     dataset_id_list = serializers.ListField(child=serializers.UUIDField(), required=False, allow_null=True)
     multiple_rounds_dialogue = serializers.BooleanField(default=False)
+    problem_optimization = serializers.BooleanField(default=False)
+    dataset_setting = RetrievalSettings(required=False)
+    model_setting = ModelSettings(required=False)
+
+    def validate(self, attrs):
+        """局部更新只允许省略整项配置，避免写入缺少必要键的 JSON。"""
+        for field, serializer in [('dataset_setting', RetrievalSettings), ('model_setting', ModelSettings)]:
+            if self.partial and field in attrs:
+                config = serializer(data=attrs[field])
+                config.is_valid(raise_exception=True)
+                attrs[field] = config.validated_data
+        return attrs
+
+
+class PreviewInput(SourceInput):
+    """团队管理员调试已有应用时传入应用编号以校验模型归属。"""
+
+    id = serializers.UUIDField(required=False, allow_null=True)
 
 
 class ApplicationInput(SourceInput):
     """创建或编辑应用时的字段白名单。"""
 
     name = serializers.CharField(max_length=128)
-    desc = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True)
+    desc = serializers.CharField(max_length=512, required=False, allow_blank=True, allow_null=True)
     prologue = serializers.CharField(max_length=1024, required=False, allow_blank=True, allow_null=True)
     example = serializers.ListField(
         child=serializers.CharField(max_length=256, allow_blank=True), required=False, allow_null=True
@@ -38,18 +117,54 @@ class ApplicationQuery(serializers.Serializer):
     desc = serializers.CharField(max_length=128, required=False, allow_blank=True)
 
 
-class HitInput(serializers.Serializer):
+class HitInput(SearchInput):
     """命中测试与知识库问答共用检索服务。"""
 
-    query_text = serializers.CharField(max_length=4096)
     top_number = serializers.IntegerField(min_value=1, max_value=10, default=3)
-    similarity = SimilarityField(default=0)
+    similarity = SimilarityField(max_value=2, default=0)
+
+
+class OriginField(serializers.CharField):
+    """只允许带协议的 HTTP 源地址，不允许路径、用户信息和响应头分隔符。"""
+
+    def to_internal_value(self, data):
+        """按浏览器 Origin 的格式保存协议、主机和非默认端口。"""
+        origin = super().to_internal_value(data)
+        if not re.fullmatch(r'https?://(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::\d{1,5})?/?', origin):
+            raise serializers.ValidationError('请填写完整的源地址，如 https://example.com')
+        try:
+            url = urlsplit(origin)
+            port = url.port
+        except ValueError as exc:
+            raise serializers.ValidationError('源地址无效') from exc
+        host = url.hostname
+        if ':' in host:
+            host = f'[{host}]'
+        if port is not None and port != {'http': 80, 'https': 443}[url.scheme]:
+            host += f':{port}'
+        return f'{url.scheme}://{host}'
+
+
+class EmbedQuery(serializers.Serializer):
+    """兼容已有嵌入代码的域名与协议参数，实际地址取自脚本来源。"""
+
+    token = serializers.RegexField(r'^[a-zA-Z0-9_-]+$', max_length=128)
+    protocol = serializers.ChoiceField(choices=['http', 'https'], required=False)
+    host = serializers.CharField(max_length=256, required=False)
+
+
+class IconInput(serializers.Serializer):
+    """图片内容和大小由公共图片保存服务统一校验。"""
+
+    file = serializers.FileField()
 
 
 class KeyInput(serializers.Serializer):
-    """密钥只允许切换启用状态。"""
+    """每个密钥拥有独立的跨域策略。"""
 
-    is_active = serializers.BooleanField()
+    is_active = serializers.BooleanField(required=False)
+    allow_cross_domain = serializers.BooleanField(required=False)
+    cross_domain_list = serializers.ListField(child=OriginField(max_length=256), max_length=100, required=False)
 
 
 class LinkInput(serializers.Serializer):
@@ -57,6 +172,10 @@ class LinkInput(serializers.Serializer):
 
     is_active = serializers.BooleanField(required=False)
     access_token_reset = serializers.BooleanField(default=False)
+    access_num = serializers.IntegerField(min_value=0, max_value=10000, required=False)
+    white_active = serializers.BooleanField(required=False)
+    white_list = serializers.ListField(child=OriginField(max_length=256), max_length=100, required=False)
+    show_source = serializers.BooleanField(required=False)
 
 
 class ExchangeInput(serializers.Serializer):
@@ -70,12 +189,30 @@ class LogQuery(serializers.Serializer):
 
     abstract = serializers.CharField(max_length=256, required=False, allow_blank=True)
     history_day = serializers.IntegerField(min_value=1, max_value=36500, default=7)
+    min_star = serializers.IntegerField(min_value=0, required=False)
+    min_trample = serializers.IntegerField(min_value=0, required=False)
+    comparer = serializers.ChoiceField(choices=['and', 'or'], default='and')
+
+
+class StatisticsQuery(serializers.Serializer):
+    """按当前时区的自然日查询指标，限制单次趋势数据的长度。"""
+
+    start_time = serializers.DateField()
+    end_time = serializers.DateField()
+
+    def validate(self, attrs):
+        """校验日期顺序，防止按日补全产生超长响应。"""
+        if not 0 <= (attrs['end_time'] - attrs['start_time']).days <= 3660:
+            raise serializers.ValidationError('请按顺序选择十年以内的日期区间')
+        return attrs
 
 
 class MessageInput(serializers.Serializer):
     """每轮会话只接受本次提出的问题。"""
 
     message = serializers.CharField(max_length=1024)
+    stream = serializers.BooleanField(default=True)
+    re_chat = serializers.BooleanField(required=False)
 
 
 class VoteInput(serializers.Serializer):
@@ -111,7 +248,7 @@ class ProfileSerializer(serializers.ModelSerializer):
         """不返回模型配置或密钥。"""
 
         model = Application
-        fields = ('id', 'name', 'desc', 'prologue', 'example', 'multiple_rounds_dialogue')
+        fields = ('id', 'name', 'desc', 'prologue', 'example', 'multiple_rounds_dialogue', 'icon')
 
 
 class ApplicationSerializer(ProfileSerializer, TimestampFields):
@@ -130,6 +267,10 @@ class ApplicationSerializer(ProfileSerializer, TimestampFields):
             'user',
             'model',
             'dataset_id_list',
+            'model_setting',
+            'dataset_setting',
+            'problem_optimization',
+            'dialogue_number',
             'create_time',
             'update_time',
         )
@@ -152,6 +293,8 @@ class KeySerializer(TimestampFields, serializers.ModelSerializer):
             'application',
             'user',
             'secret_key',
+            'allow_cross_domain',
+            'cross_domain_list',
             'is_active',
             'create_time',
             'update_time',
@@ -167,7 +310,15 @@ class LinkSerializer(serializers.ModelSerializer):
         """不返回审计或账户字段。"""
 
         model = ApplicationAccessToken
-        fields = ('application_id', 'access_token', 'is_active')
+        fields = (
+            'application_id',
+            'access_token',
+            'is_active',
+            'access_num',
+            'white_list',
+            'white_active',
+            'show_source',
+        )
 
 
 class ChatSerializer(TimestampFields, serializers.ModelSerializer):
@@ -203,6 +354,17 @@ class RecordSerializer(TimestampFields, serializers.ModelSerializer):
     dataset_id = serializers.UUIDField(read_only=True, allow_null=True)
     paragraph_id = serializers.UUIDField(read_only=True, allow_null=True)
     improve_paragraph_id_list = serializers.PrimaryKeyRelatedField(source='improvements', many=True, read_only=True)
+    paragraph_list = serializers.ListField(source='details.search_step.paragraph_list', default=list)
+    padding_problem_text = serializers.CharField(source='details.problem_padding.padding_problem_text', default=None)
+    dataset_list = serializers.SerializerMethodField()
+
+    def get_dataset_list(self, obj) -> list[dict]:
+        """聚合引用的知识库，返回当时的名称，即使原段落已经删除。"""
+        names = {
+            item['dataset_id']: item.get('dataset_name', '')
+            for item in obj.details.get('search_step', {}).get('paragraph_list', [])
+        }
+        return [{'id': key, 'name': value} for key, value in names.items()]
 
     class Meta:
         """提供原始外键和明确的 ID 字段。"""
@@ -222,6 +384,11 @@ class RecordSerializer(TimestampFields, serializers.ModelSerializer):
             'source_type',
             'message_tokens',
             'answer_tokens',
+            'const',
+            'run_time',
+            'padding_problem_text',
+            'dataset_list',
+            'paragraph_list',
             'problem_text',
             'answer_text',
             'improve_paragraph_id_list',

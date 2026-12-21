@@ -1,5 +1,7 @@
 """团队、供应商和模型管理接口。"""
 
+from functools import partial
+
 from django.db import IntegrityError
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -20,9 +22,11 @@ from .serializers import CatalogInput
 from .serializers import CatalogQuery
 from .serializers import DetailsResponse
 from .serializers import EntriesResponse
+from .serializers import ModelMetaSerializer
 from .serializers import ModelQuery
 from .serializers import ModelSerializer
 from .serializers import ProviderActionPath
+from .tasks import schedule_download
 
 LIST = {200: EntriesResponse, 'default': ErrorResponse}
 DETAIL = {200: DetailsResponse, 'default': ErrorResponse}
@@ -135,9 +139,11 @@ def save_model(request, instance=None):
     serializer.is_valid(raise_exception=True)
     try:
         with transaction.atomic():
-            serializer.save(
+            model = serializer.save(
                 user=request.user, updated_by=request.user, **({} if instance else {'created_by': request.user})
             )
+            if model.status == Model.Status.DOWNLOAD:
+                transaction.on_commit(partial(schedule_download, str(model.pk), model.updated_at.isoformat()))
     except IntegrityError as exc:
         raise ValidationError('同名模型已存在') from exc
     return StandardResponse(data=serializer.data)
@@ -167,6 +173,27 @@ class Models(WorkspaceView):
         """创建模型前检查输入和供应商可用性。"""
         return save_model(request)
 
+    @extend_schema(
+        tags=['模型'],
+        summary='添加并下载本地模型',
+        operation_id='model_download',
+        request=ModelSerializer,
+        responses=DETAIL,
+    )
+    def put(self, request):
+        """兼容下载入口，重用新增模型的权限、目录和凭据校验。"""
+        return save_model(request)
+
+
+class ModelMeta(WorkspaceView):
+    """本地模型下载进度。"""
+
+    @extend_schema(tags=['模型'], summary='查询个人模型下载状态', responses=DETAIL)
+    def get(self, request, model_id):
+        """查询时按当前用户过滤，数据库也不读取密钥列。"""
+        row = get_object_or_404(Model.objects.defer('credential'), pk=model_id, user=request.user)
+        return StandardResponse(data=ModelMetaSerializer(row).data)
+
 
 class ModelDetail(WorkspaceView):
     """模型凭据不通过团队资源授权共享。"""
@@ -182,7 +209,11 @@ class ModelDetail(WorkspaceView):
         return save_model(request, get_object_or_404(Model, pk=model_id, user=request.user))
 
     @extend_schema(tags=['模型'], summary='删除模型', responses=ACTION_RESPONSES)
+    @transaction.atomic
     def delete(self, request, model_id):
-        """仅允许删除本人模型。"""
-        get_object_or_404(Model, pk=model_id, user=request.user).delete()
+        """仅允许删除本人未被应用引用的模型，避免解除现有应用的对话配置。"""
+        model = get_object_or_404(Model.objects.select_for_update(), pk=model_id, user=request.user)
+        if model.application_set.exists():
+            raise ValidationError('该模型已关联应用，请先在应用中更换模型')
+        model.delete()
         return StandardResponse(data=True)

@@ -6,6 +6,7 @@ from rest_framework import serializers
 from apps.users.models import User
 from core.auth_backends import InactiveAccountError
 from core.exceptions import AppApiException
+from core.permissions import is_administrator
 from core.stat_code import StatCode
 
 
@@ -39,3 +40,27 @@ class UserSerializer(serializers.ModelSerializer):
 
         model = User
         fields = ('id', 'email', 'username')
+
+
+class AccountProfile(UserSerializer):
+    """本人和管理员可见的资料，团队邀请搜索不暴露手机号。"""
+
+    role = serializers.SerializerMethodField()
+
+    def get_role(self, user) -> str:
+        """根据 Django 权限组生成工作区菜单所需的角色。"""
+        if is_administrator(user):
+            return 'ADMIN'
+        return 'USER' if any(group.name == 'USER' for group in user.groups.all()) else 'SESSION'
+
+    class Meta(UserSerializer.Meta):
+        """只返回非敏感账户属性。"""
+
+        fields = UserSerializer.Meta.fields + (
+            'nick_name',
+            'phone',
+            'role',
+            'is_active',
+            'must_change_password',
+            'date_joined',
+        )

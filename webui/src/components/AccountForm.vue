@@ -11,13 +11,14 @@ import { reportAccountError } from '@/accountError'
 import { useUserStore } from '@/stores/user'
 
 /** 页面路由和已登录用户的改密弹窗使用相同的密码、验证码规则。 */
-export type Mode = 'login' | 'register' | 'forgot_password' | 'reset_password' | 'current'
+export type Mode = 'login' | 'register' | 'forgot_password' | 'reset_password' | 'initial_password' | 'current'
 const { mode } = defineProps<{ mode: Mode }>()
 const router = useRouter()
 const session = useUserStore()
 const form = ref<FormInstance>()
 const sending = ref(false)
 const submitting = ref(false)
+const registration = ref(true)
 const fields = reactive({
   username: '',
   password: '',
@@ -31,6 +32,7 @@ const actions = {
   register: '注册',
   forgot_password: '立即验证',
   reset_password: '确认修改',
+  initial_password: '确认修改',
   current: '修改密码'
 }
 
@@ -65,6 +67,12 @@ if (mode === 'register') {
 
 // 重置页刷新后从当前历史条目恢复数据，避免验证码写入新链接和服务器访问日志。
 onMounted(() => {
+  if (mode === 'login' || mode === 'register') {
+    void api.systemProfile().then(profile => {
+      registration.value = profile.allow_registration
+      if (!registration.value && mode === 'register') void router.replace('/login')
+    }).catch(() => { /* 配置请求失败时由注册接口判断是否允许开户。 */ })
+  }
   if (mode !== 'reset_password') return
   const proof: Verification | undefined = history.state?.verification
   if (!proof?.code || !proof.email) {
@@ -116,6 +124,11 @@ async function submit() {
       case 'register':
         await api.register({ username, email, code, password, re_password })
         message.success('注册成功')
+        break
+      case 'initial_password':
+        await api.initialPassword(session.token, { password, re_password })
+        session.clear()
+        message.success('密码已更新，请重新登录')
         break
       case 'forgot_password':
         await api.checkCode({ email, code }, 'reset_password')
@@ -197,7 +210,7 @@ async function submit() {
     </template>
 
     <div v-if="mode === 'login'" class="login-links">
-      <RouterLink to="/register">注册</RouterLink>
+      <RouterLink v-if="registration" to="/register">注册</RouterLink>
       <RouterLink to="/forgot_password">忘记密码</RouterLink>
     </div>
     <Button type="primary" html-type="submit" size="large" block :loading="submitting" :disabled="sending">

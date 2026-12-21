@@ -1,12 +1,20 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Badge, Button, Input, InputSearch, Modal, Space, Switch, Table, Tooltip, message } from 'ant-design-vue'
+import { Badge, Button, Form, FormItem, Input, InputNumber, InputSearch, Modal, Select, Space, Switch, Table, Textarea, Tooltip, message } from 'ant-design-vue'
 import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue'
-import { DeleteOutlined, EditOutlined, PlusOutlined, ReloadOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import { DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import { api, type Page } from '@/api/workspace'
 
+import { downloadText, getDataset, type Segment } from '@/api/datasets'
+import MoveDialog from './MoveDialog.vue'
+import SyncDialog from './SyncDialog.vue'
+
 interface DocumentRow {
+  type: '0' | '1'
+  hit_handling_method: 'optimization' | 'directly_return'
+  directly_return_similarity: number
+  meta: { source_url?: string; selector?: string }
   id: string
   name: string
   char_length: number
@@ -29,15 +37,129 @@ const saving = ref(false)
 const editing = ref('')
 const name = ref('')
 const pagination = reactive({ current: 1, pageSize: 10, total: 0, showSizeChanger: true })
+const selected = ref<string[]>([])
+const move = ref<InstanceType<typeof MoveDialog>>()
+const site = ref(false)
+const sync = ref<InstanceType<typeof SyncDialog>>()
+const showWeb = ref(false)
+const showSettings = ref(false)
+const configuring = ref<DocumentRow>()
+const webForm = reactive({ urls: '', selector: '' })
+const hitFilter = ref<string>()
+const settings = reactive({
+  method: 'optimization', threshold: 0.9, source: '', selector: ''
+})
+const methods = [
+  { value: 'optimization', label: '模型优化' },
+  { value: 'directly_return', label: '直接回答' }
+]
+
+/** 批量操作完成后清除选择，避免对同一批文档重复提交。 */
+async function refresh() {
+  selected.value = []
+  await load()
+}
+
+/** 批量删除前二次确认，批量同步时禁用重复提交。 */
+async function bulk(method: 'PUT' | 'DELETE') {
+  const ids = [...selected.value]
+  const url = endpoint.value + '/_bach'
+  async function execute() {
+    if (!ids.length || saving.value) return
+    saving.value = true
+    try {
+      await api(url, method, { id_list: ids }, method === 'PUT' ? { async: 'true' } : undefined)
+      await refresh()
+      message.success(method === 'DELETE' ? '已删除选中文档' : '已提交同步')
+    } finally { saving.value = false }
+  }
+  if (method === 'DELETE') {
+    Modal.confirm({
+      title: '删除选中的 ' + ids.length + ' 篇文档？', content: '相关分段和索引也将删除，操作无法撤销。',
+      okType: 'danger', okText: '删除', cancelText: '取消', onOk: execute
+    })
+  } else if (ids.some(id => rows.value.find(row => row.id === id)?.type !== '0')) {
+    Modal.confirm({
+      title: '同步选中文档？', content: '已选网页的现有分段和手动修改将被覆盖。',
+      okText: '同步', cancelText: '取消', onOk: execute
+    })
+  } else {
+    try { await execute() } catch { return }
+  }
+}
+
+/** 编辑单篇文档时同步显示网页来源及自定义选择器。 */
+function configure(row?: DocumentRow) {
+  configuring.value = row
+  settings.method = row?.hit_handling_method || 'optimization'
+  settings.threshold = row?.directly_return_similarity ?? 0.9
+  settings.source = row?.meta?.source_url || ''
+  settings.selector = row?.meta?.selector || ''
+  showSettings.value = true
+}
+
+/** 批量只提交命中策略，不覆盖每个文档的来源地址。 */
+async function saveSettings() {
+  const row = configuring.value
+  const body = {
+    hit_handling_method: settings.method,
+    ...(settings.method === 'directly_return' && { directly_return_similarity: settings.threshold })
+  }
+  if (settings.method === 'directly_return' && !Number.isFinite(settings.threshold)) {
+    return message.warning('请填写直接回答阈值')
+  }
+  if (saving.value) return
+  saving.value = true
+  try {
+    if (row) {
+      const meta = { source_url: settings.source.trim(), selector: settings.selector.trim() }
+      await api(endpoint.value + '/' + row.id, 'PUT', {
+        ...body, ...(row.type === '1' && (meta.source_url || row.meta?.source_url) ? { meta } : {})
+      })
+    } else {
+      await api(endpoint.value + '/batch_hit_handling', 'PUT', { ...body, id_list: selected.value })
+    }
+    showSettings.value = false
+    await refresh()
+    message.success('设置已保存')
+  } catch { return } finally { saving.value = false }
+}
+
+/** 导入显式指定的网页，保留首次出现的顺序。 */
+async function importWeb() {
+  const urls = [...new Set(webForm.urls.split(/\r?\n/).map(row => row.trim()).filter(Boolean))]
+  if (!urls.length || saving.value) return
+  saving.value = true
+  try {
+    await api(endpoint.value + '/web', 'POST', { source_url_list: urls, selector: webForm.selector.trim() }, { async: 'true' })
+    showWeb.value = false
+    webForm.urls = ''
+    webForm.selector = ''
+    query.value = ''
+    search()
+    message.success('网页已提交导入')
+  } catch { return } finally { saving.value = false }
+}
+
+/** 导出所选文档的全部分段和标题，保留 Markdown 段落格式。 */
+async function exportDocument(row: DocumentRow) {
+  try {
+    const data = await api<Segment[]>(endpoint.value + '/' + row.id + '/paragraph')
+    const body = data.map(item => (item.title ? '# ' + item.title + '\n\n' : '') + item.content).join('\n\n')
+    downloadText(row.name.replace(/\.(md|markdown)$/i, '') + '.md', body)
+  } catch { return }
+}
+
 const columns: TableColumnsType<DocumentRow> = [
   { title: '文件名称', key: 'name', width: 265 },
   { title: '字符数', key: 'length', width: 92, align: 'right' },
   { title: '分段', dataIndex: 'paragraph_count', width: 76, align: 'right' },
   { title: '文件状态', key: 'status', width: 104 },
   { title: '启用状态', key: 'active', width: 96 },
+  { title: '命中处理方式', key: 'handling', width: 155 },
   { title: '创建时间', dataIndex: 'create_time', key: 'time', width: 175 },
   { title: '更新时间', dataIndex: 'update_time', key: 'timeUpdated', width: 175 },
-  { title: '操作', key: 'actions', width: 102, fixed: 'right' }
+  { title: '操作', key: 'actions', width: 175, fixed: 'right' }
 ]
 let revision = 0
 let timer: number | undefined
@@ -48,7 +170,7 @@ async function load(silent = false) {
   if (!silent) busy.value = true
   try {
     const result = await api<Page<DocumentRow>>(
-      `${endpoint.value}/${pagination.current}/${pagination.pageSize}`, 'GET', undefined, { name: applied.value || undefined }
+      `${endpoint.value}/${pagination.current}/${pagination.pageSize}`, 'GET', undefined, { name: applied.value || undefined, hit_handling_method: hitFilter.value }
     )
     if (current !== revision) return
     rows.value = result.records
@@ -61,6 +183,7 @@ async function load(silent = false) {
 
 /** 搜索或改变每页数量时从第一页开始。 */
 function search() {
+  selected.value = []
   applied.value = query.value.trim()
   pagination.current = 1
   editing.value = ''
@@ -100,14 +223,27 @@ async function saveName() {
 }
 
 /** 按服务端处理结果重新读取状态，失败时保留原有开关位置。 */
+function confirmRefresh(row: DocumentRow) {
+  if (row.type !== '1') return update(row, true)
+  if (!row.meta?.source_url) {
+    message.info('请先设置文档地址')
+    return configure(row)
+  }
+  Modal.confirm({
+    title: '同步网页文档？', content: '将从网页重新获取正文，原有分段和手动修改将被覆盖。',
+    okText: '同步', cancelText: '取消', onOk: () => update(row, true)
+  })
+}
+
+/** 启用状态和文档刷新完成后读取最新列表。 */
 async function update(row: DocumentRow, retry = false) {
   if (saving.value) return
   saving.value = true
   try {
     const url = endpoint.value + '/' + row.id
-    if (retry) await api(url + '/refresh', 'PUT')
+    if (retry) await api(url + '/refresh', 'PUT', undefined, { async: 'true' })
     else await api(url, 'PUT', { is_active: !row.is_active })
-    message.success(retry ? '已重新导入' : row.is_active ? '禁用成功' : '启用成功')
+    message.success(retry ? '已提交刷新' : row.is_active ? '禁用成功' : '启用成功')
     await load(true)
   } catch { return } finally { saving.value = false }
 }
@@ -120,19 +256,29 @@ function remove(row: DocumentRow) {
     okText: '删除', okType: 'danger', cancelText: '取消',
     async onOk() {
       await api(url, 'DELETE')
-      await load()
+      await refresh()
       message.success('删除成功')
     }
   })
 }
 
 function rowEvents(row: DocumentRow) {
-  return { onClick: () => router.push(`/dataset/${datasetId.value}/${row.id}`), style: { cursor: 'pointer' } }
+  return { onClick: (event: MouseEvent) => {
+    if (!(event.target as Element).closest('.ant-table-selection-column')) {
+      void router.push(`/dataset/${datasetId.value}/${row.id}`)
+    }
+  }, style: { cursor: 'pointer' } }
 }
 
-watch(datasetId, () => {
+watch(datasetId, async id => {
   query.value = ''
+  site.value = false
+  hitFilter.value = undefined
   search()
+  try {
+    const dataset = await getDataset(id)
+    if (datasetId.value === id) site.value = dataset.type === '1'
+  } catch { return }
 }, { immediate: true })
 
 onMounted(() => {
@@ -151,11 +297,22 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <Button type="primary" @click="router.push({ path: '/dataset/upload', query: { id: datasetId } })">
         <UploadOutlined /> 上传文档
       </Button>
+      <Button @click="showWeb = true">导入网页</Button>
+      <Button v-if="site" @click="sync?.open(datasetId)">同步知识库</Button>
+      <Select v-model:value="hitFilter" placeholder="命中处理方式" style="width: 146px" :options="methods" allow-clear @change="search" />
       <InputSearch v-model:value="query" placeholder="按文档名称搜索" allow-clear class="filter"
         @search="search" @blur="query.trim() !== applied && search()" />
     </div>
-    <Table row-key="id" :columns="columns" :data-source="rows" :custom-row="rowEvents"
-      :pagination="pagination" :loading="busy" :scroll="{ x: 1085 }" @change="changePage">
+    <Space v-if="selected.length" wrap class="selection">
+      <span>已选 {{ selected.length }} 篇文档</span>
+      <Button type="link" @click="selected = []">取消选择</Button>
+      <Button :disabled="saving" @click="bulk('PUT')">同步文档</Button>
+      <Button :disabled="saving" @click="move?.open(selected)">迁移</Button>
+      <Button :disabled="saving" @click="configure()">设置命中方式</Button>
+      <Button danger :disabled="saving" @click="bulk('DELETE')">批量删除</Button>
+    </Space>
+    <Table :row-selection="{ preserveSelectedRowKeys: true, selectedRowKeys: selected, onChange: keys => selected = keys.map(String) }" row-key="id" :columns="columns" :data-source="rows" :custom-row="rowEvents"
+      :pagination="pagination" :loading="busy" :scroll="{ x: 1350 }" @change="changePage">
       <template #bodyCell="{ column, record, text }">
         <template v-if="column.key === 'name'">
           <Space v-if="editing === record.id" @click.stop>
@@ -180,12 +337,24 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <span v-else-if="column.key === 'active'" @click.stop>
           <Switch :checked="record.is_active" :disabled="saving" size="small" aria-label="启用文档" @change="update(record as DocumentRow)" />
         </span>
+        <template v-else-if="column.key === 'handling'">
+          {{ record.hit_handling_method === 'directly_return' ? '直接回答 ≥ ' + record.directly_return_similarity : '模型优化' }}
+        </template>
         <template v-else-if="column.key === 'time' || column.key === 'timeUpdated'">
           {{ new Date(text).toLocaleString('zh-CN', { hour12: false }) }}
         </template>
         <Space v-else-if="column.key === 'actions'" :size="4" @click.stop>
-          <Tooltip v-if="record.status === '2'" title="重试">
-            <Button type="text" size="small" aria-label="重试" @click="update(record as DocumentRow, true)"><ReloadOutlined /></Button>
+          <Tooltip title="文档设置">
+            <Button type="text" size="small" aria-label="文档设置" @click="configure(record as DocumentRow)"><SettingOutlined /></Button>
+          </Tooltip>
+          <Tooltip title="迁移">
+            <Button type="text" size="small" aria-label="迁移文档" @click="move?.open([record.id])"><SwapOutlined /></Button>
+          </Tooltip>
+          <Tooltip title="导出 Markdown">
+            <Button type="text" size="small" aria-label="导出文档" @click="exportDocument(record as DocumentRow)"><DownloadOutlined /></Button>
+          </Tooltip>
+          <Tooltip :title="record.status === '2' ? '重试' : '刷新文档'">
+            <Button type="text" size="small" :aria-label="record.status === '2' ? '重试' : '刷新文档'" @click="confirmRefresh(record as DocumentRow)"><ReloadOutlined /></Button>
           </Tooltip>
           <Tooltip title="删除">
             <Button type="text" size="small" danger aria-label="删除文档" @click="remove(record as DocumentRow)"><DeleteOutlined /></Button>
@@ -202,11 +371,47 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <Button v-else type="link" @click="edit()"><PlusOutlined /> 快速创建空白文档</Button>
       </template>
     </Table>
+    <SyncDialog ref="sync" @synced="refresh" />
+    <MoveDialog ref="move" :dataset="datasetId" @moved="refresh" />
+    <Modal v-model:open="showWeb" title="导入网页" ok-text="导入" cancel-text="取消" :confirm-loading="saving"
+      :ok-button-props="{ disabled: !webForm.urls.trim() }" @ok="importWeb">
+      <Form layout="vertical">
+        <FormItem label="文档地址" required>
+          <Textarea v-model:value="webForm.urls" :rows="6" placeholder="每行填写一个公开网页地址" />
+        </FormItem>
+        <FormItem label="正文选择器">
+          <Input v-model:value="webForm.selector" :maxlength="256" placeholder="例如 article 或 .main" />
+        </FormItem>
+      </Form>
+      <p class="wk-muted">仅采集列出的网页。已有同地址的文档会替换正文。</p>
+    </Modal>
+    <Modal v-model:open="showSettings" :title="configuring ? '文档设置' : '批量设置命中方式'" ok-text="保存"
+      cancel-text="取消" :confirm-loading="saving" @ok="saveSettings">
+      <Form layout="vertical">
+        <FormItem label="命中处理方式">
+          <Select v-model:value="settings.method" :options="methods" />
+        </FormItem>
+        <FormItem v-if="settings.method === 'directly_return'" label="直接回答阈值">
+          <InputNumber v-model:value="settings.threshold" :min="0" :max="2" :step="0.05" />
+          <p class="wk-muted">命中分数达到阈值时直接回复分段原文。混合检索最高分为 2。</p>
+        </FormItem>
+        <template v-if="configuring?.type === '1'">
+          <FormItem label="文档地址">
+            <Input v-model:value="settings.source" :maxlength="2048" placeholder="公开网页地址" />
+          </FormItem>
+          <FormItem label="正文选择器">
+            <Input v-model:value="settings.selector" :maxlength="256" placeholder="例如 article 或 .main" />
+          </FormItem>
+          <p class="wk-muted">修改来源后，下次刷新时更新网页正文。</p>
+        </template>
+      </Form>
+    </Modal>
   </section>
 </template>
 
 <style scoped>
 .documents { flex-wrap: wrap; }
+.selection { margin-bottom: 14px; }
 .documents h2 { margin: 0 auto 0 0; font-size: 20px; }
 .filter { max-width: 255px; }
 .filename { display: flex; gap: 8px; align-items: center; }

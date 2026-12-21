@@ -6,6 +6,9 @@ import { DatabaseOutlined, GlobalOutlined, PlusOutlined } from '@ant-design/icon
 import * as datasets from '@/api/datasets'
 import type { Dataset } from '@/api/datasets'
 
+import SyncDialog from './SyncDialog.vue'
+
+const sync = ref<InstanceType<typeof SyncDialog>>()
 const router = useRouter()
 const page = ref(1)
 const size = ref(12)
@@ -56,7 +59,9 @@ onMounted(() => load())
               <GlobalOutlined v-if="item.type === '1'" /><DatabaseOutlined v-else /> {{ item.name }}
             </RouterLink>
           </template>
-          <template #extra><Tag>{{ item.type === '1' ? 'Web 站点' : '通用' }}</Tag></template>
+          <template #extra>
+            <Button v-if="item.type === '1'" size="small" type="link" @click="sync?.open(item.id)">同步</Button>
+            <Tag>{{ item.type === '1' ? 'Web 站点' : '通用' }}</Tag></template>
           <p class="description">{{ item.desc }}</p>
           <Space wrap class="wk-muted">
             <span>{{ item.document_count }} 文档</span>
@@ -65,6 +70,7 @@ onMounted(() => load())
           </Space>
           <template #actions>
             <RouterLink :to="'/dataset/' + item.id + '/document'">文档</RouterLink>
+            <RouterLink :to="'/dataset/' + item.id + '/problem'">问题</RouterLink>
             <RouterLink :to="'/dataset/' + item.id + '/hit-test'">命中测试</RouterLink>
             <RouterLink :to="'/dataset/' + item.id + '/setting'">设置</RouterLink>
             <Popconfirm title="确定删除数据集及其全部文档、段落和索引？" @confirm="remove(item)">
@@ -74,6 +80,7 @@ onMounted(() => load())
         </Card>
       </div>
     </Spin>
+    <SyncDialog ref="sync" @synced="load(page)" />
     <Pagination :current="page" :page-size="size" :total="total" hide-on-single-page :show-size-changer="false" @change="load" />
   </section>
 </template>

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { Button, Empty, InputNumber, Tag, Textarea } from 'ant-design-vue'
+import { Button, Empty, InputNumber, RadioButton, RadioGroup, Tag, Textarea } from 'ant-design-vue'
 import { SearchOutlined } from '@ant-design/icons-vue'
 import { api } from '@/api/workspace'
 import { useJob, type Paragraph } from '@/api/application'
@@ -10,6 +10,7 @@ import ParagraphDialog from '@/components/workspace/ParagraphDialog.vue'
 const route = useRoute()
 const path = '/' + route.meta.detail + '/' + route.params.id + '/hit_test'
 const query = ref('')
+const mode = ref<'embedding' | 'keywords' | 'blend'>('embedding')
 const similarity = ref(60)
 const top = ref(5)
 const results = ref<Paragraph[]>([])
@@ -17,12 +18,12 @@ const lastQuery = ref('')
 const details = ref<InstanceType<typeof ParagraphDialog>>()
 const { busy, run } = useJob()
 
-/** 界面显示百分比，检索接口接收 0 到 1 之间的阈值。 */
+/** 界面显示百分比，混合模式允许两路得分相加，接口最大阈值为 2。 */
 function search(text = query.value.trim()) {
-  if (!text) return
+  if (!text || !top.value || similarity.value == null || busy.value) return
   void run(async () => {
     results.value = await api<Paragraph[]>(path, 'GET', undefined, {
-      query_text: text, top_number: top.value, similarity: similarity.value / 100
+      query_text: text, top_number: top.value, similarity: similarity.value / 100, search_mode: mode.value
     })
     lastQuery.value = text
     if (query.value.trim() === text) query.value = ''
@@ -44,13 +45,19 @@ function onEnter(event: KeyboardEvent) {
       <div class="wk-between">
         <h1>命中测试</h1>
         <div class="wk-toolbar">
-          <label>相似度 <InputNumber v-model:value="similarity" :min="1" :max="100" :precision="0" /> %</label>
+          <RadioGroup v-model:value="mode" :disabled="busy" @change="similarity = mode === 'keywords' ? 0 : 60">
+            <RadioButton value="embedding">向量检索</RadioButton>
+            <RadioButton value="keywords">全文检索</RadioButton>
+            <RadioButton value="blend">混合检索</RadioButton>
+          </RadioGroup>
+          <label>相似度 <InputNumber v-model:value="similarity" :min="0" :max="mode === 'blend' ? 200 : 100" :precision="0" /> %</label>
           <label>返回 Top <InputNumber v-model:value="top" :min="1" :max="10" :precision="0" /> 个分段</label>
         </div>
       </div>
+      <p v-if="mode === 'blend'" class="wk-muted">混合得分为向量相似度与全文得分之和，范围为 0–200%。</p>
       <div class="wk-prompt">
         <Textarea v-model:value="query" :rows="3" placeholder="输入问题，测试匹配的知识库分段" @press-enter="onEnter" />
-        <Button type="primary" :loading="busy" :disabled="!query.trim() || !top || !similarity" @click="search()">
+        <Button type="primary" :loading="busy" :disabled="!query.trim() || !top || similarity == null" @click="search()">
           <SearchOutlined /> 测试
         </Button>
       </div>

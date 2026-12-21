@@ -19,6 +19,9 @@ class User(AbstractUser, BaseModel):
     username = models.CharField(max_length=150, unique=True, verbose_name='用户名')
     password = models.CharField(max_length=150, verbose_name='密码')
     is_active = models.BooleanField(default=True)
+    nick_name = models.CharField(max_length=64, blank=True, verbose_name='姓名')
+    phone = models.CharField(max_length=32, blank=True, verbose_name='手机号')
+    must_change_password = models.BooleanField(default=False, verbose_name='下次登录时修改初始密码')
     # 后台访问资格独立于业务角色，已有账户和新注册账户默认关闭。
     is_staff = models.BooleanField(default=False, verbose_name='可登录管理站点')
     # 保留原反向访问名，同时支持 Django UserManager.with_perm() 使用的 user 查询路径。

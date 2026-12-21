@@ -21,10 +21,14 @@ fi
 ### 3. 启动开发服务
 
 ```bash
+uv run python manage.py migrate --settings=settings.development
+uv run python scripts/init_model_providers.py --settings=settings.development
+# 首次使用且尚无管理员时创建管理员账户
+uv run python manage.py createsuperuser --settings=settings.development
 uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development --noreload
 ```
 
-迁移仅创建目录表。首次部署或增加供应商时，手动运行 [供应商初始化脚本](scripts/init_model_providers.py)。脚本只补登记缺失的供应商，保留已有启用状态和排序。后续接入新供应商时在脚本中追加条目并实现调用适配器。
+供应商目录的表结构由数据库迁移创建，供应商记录由[初始化脚本](scripts/init_model_providers.py)写入。首次部署或增加供应商时手动运行脚本，默认保留已有启用状态和排序。
 
 ### 4. 每 30 分钟同步供应商模型目录
 
@@ -66,6 +70,7 @@ uv run python manage.py collectstatic --noinput --settings=settings.development
 uv run python manage.py test --settings=settings.testing
 uv run python manage.py spectacular --validate --fail-on-warn --settings=settings.testing --file schema.yaml
 cd webui
+npm ci
 npx playwright install chromium
 npm test
 ```

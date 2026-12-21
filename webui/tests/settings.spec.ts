@@ -17,11 +17,20 @@ test('成员管理权限包含使用，取消使用会一起撤销管理', async
   const matrix = { APPLICATION: [], DATASET: [{ id: 'item', name: '指南', type: 'DATASET', operate: { USE: false, MANAGE: false } }] }
   await page.route('**/api/team/member/team-id', route => route.fulfill({ json: { code: 200, data: matrix } }))
   await page.goto('/setting')
+  const members = page.getByPlaceholder('搜索用户名')
+  await members.fill('unknown')
+  await expect(page.getByText('权限设置', { exact: true })).toHaveCount(0)
+  await members.fill('Reader')
   await page.getByText('权限设置', { exact: true }).click()
   const row = page.locator('.grant').filter({ hasText: '指南' })
   const [manage, use] = [row.getByRole('checkbox').nth(0), row.getByRole('checkbox').nth(1)]
   await manage.check()
   await expect(use).toBeChecked()
+  const resources = page.getByPlaceholder('搜索数据集名称')
+  await resources.fill('文档')
+  await expect(row).toHaveCount(0)
+  await resources.clear()
+  await expect(manage).toBeChecked()
   await use.uncheck()
   await expect(manage).not.toBeChecked()
   await use.check()
@@ -34,7 +43,11 @@ test('成员管理权限包含使用，取消使用会一起撤销管理', async
 
 test('Web 站点导入在提交时携带正文选择器', async ({ page }) => {
   await page.route('**/api/dataset/document/split_pattern', route => route.fulfill({ json: { code: 200, data: [] } }))
-  await page.route('**/api/dataset/web', route => route.fulfill({ json: { code: 200, data: { id: 'wiki' } } }))
+  await page.route('**/api/dataset/web', route => route.fulfill({ json: { code: 200, data: { task_id: 'import' } } }))
+  let polls = 0
+  await page.route('**/api/dataset/tasks/import', route => route.fulfill({
+    json: { code: 200, data: ++polls === 1 ? { status: 'running' } : { status: 'success', result: { id: 'wiki' } } }
+  }))
   await page.goto('/dataset/create')
   await page.getByPlaceholder('例如 产品使用手册').fill('产品手册')
   await page.locator('textarea').first().fill('帮助站')
@@ -45,9 +58,10 @@ test('Web 站点导入在提交时携带正文选择器', async ({ page }) => {
   const sent = page.waitForRequest(req => req.url().endsWith('/api/dataset/web'))
   await page.getByRole('button', { name: '确认创建' }).click()
   expect((await sent).postDataJSON()).toEqual({
-    name: '产品手册', desc: '帮助站', url: 'https://example.org/docs/', selector: 'main'
+    name: '产品手册', desc: '帮助站', url: 'https://example.org/docs/', selector: 'main', async: true
   })
   await expect(page.getByText('数据集已创建')).toBeVisible()
+  expect(polls).toBe(2)
 })
 
 const provider = 'model_wenxin_provider'
@@ -99,6 +113,26 @@ test('供应商未初始化时提示联系管理员并禁用添加入口', async
   await page.goto('/template')
   await expect(page.getByText('尚未初始化模型供应商，请联系管理员。')).toBeVisible()
   await expect(page.getByRole('button', { name: '添加模型' })).toBeDisabled()
+})
+
+test('本地模型展示下载进度，轮询仅取状态，成功后允许编辑', async ({ page }) => {
+  const local: ModelInfo = {
+    ...saved, provider: 'model_ollama_provider', model_name: 'local:small', status: 'DOWNLOAD',
+    meta: { down_model_chunk: [{ digest: 'layer', index: 0, progress: 25, status: 'pulling' }] }
+  }
+  let polls = 0
+  await page.route('**/api/model/old/meta', route => {
+    polls++
+    return route.fulfill({ json: { code: 200, data: { id: 'old', meta: {}, status: 'SUCCESS' } } })
+  })
+  await mockCatalog(page, local)
+  await expect(page.getByText('下载中', { exact: true })).toBeVisible()
+  await expect(page.getByText('25%')).toBeVisible()
+  const edit = page.getByRole('button', { name: '编辑' })
+  await expect(edit).toBeDisabled()
+  await expect(page.getByText('已启用', { exact: true })).toBeVisible({ timeout: 10000 })
+  await expect(edit).toBeEnabled()
+  expect(polls).toBe(1)
 })
 
 test('首次同步前给出等待提示，不请求空模型的凭据表单', async ({ page }) => {

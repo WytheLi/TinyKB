@@ -45,18 +45,22 @@ const router = createRouter({
           children: [
             { path: '', redirect: { name: 'Document' } },
             { path: 'document', name: 'Document', meta: { title: '文档' }, component: () => import('@/views/dataset/Documents.vue') },
+            { path: 'problem', name: 'Problem', meta: { title: '问题' }, component: () => import('@/views/dataset/Problems.vue') },
             { path: 'setting', name: 'DatasetSetting', meta: { title: '知识库设置' }, component: () => import('@/views/dataset/Settings.vue') },
             { path: 'hit-test', name: 'DatasetHitTest', meta: { title: '命中测试' }, component: () => import('@/views/workspace/HitTest.vue') },
             { path: ':documentId', name: 'Paragraph', meta: { title: '分段' }, component: () => import('@/views/dataset/Paragraphs.vue') }
           ]
         },
         { path: 'setting', alias: '/setting/team', name: 'setting', meta: { title: '团队管理', detail: 'setting' }, component: () => import('@/views/Team.vue') },
+        { path: 'setting/users', alias: '/user-manage', name: 'UserManage', meta: { title: '用户管理', detail: 'setting', menu: 'setting', admin: true }, component: () => import('@/views/Users.vue') },
+        { path: 'setting/email', alias: '/email', name: 'EmailSetting', meta: { title: '邮箱设置', detail: 'setting', menu: 'setting', admin: true }, component: () => import('@/views/EmailSetting.vue') },
         { path: 'template', alias: '/setting/models', name: 'template', meta: { title: '模型管理', detail: 'setting', menu: 'setting' }, component: () => import('@/views/Models.vue') }
       ]
     },
     // 匿名访问链接使用应用自己的临时凭证，不走管理页面登录守卫。
     { path: '/chat/:accessToken', alias: '/ui/chat/:accessToken', name: 'Chat', meta: { title: '对话' }, component: () => import('@/views/application/Chat.vue') },
     { path: '/login', name: 'login', component: account, meta: { title: '登录' } },
+    { path: '/initial_password', name: 'initial_password', component: account, meta: { requiresAuth: true, title: '首次登录，请修改初始密码' } },
     { path: '/register', name: 'register', component: account, meta: { title: '注册' } },
     { path: '/forgot_password', name: 'forgot_password', component: account, meta: { title: '忘记密码' } },
     {
@@ -82,9 +86,13 @@ router.beforeEach(async (to) => {
   if (!to.meta.requiresAuth) return
   const session = useUserStore()
   if (!session.token) return { name: 'login' }
-  if (session.user) return
   try {
-    await session.restore()
+    if (!session.user) await session.restore()
+    if (session.user?.must_change_password) {
+      if (to.name !== 'initial_password') return { name: 'initial_password' }
+      return
+    }
+    if (to.name === 'initial_password' || (to.meta.admin && session.user?.role !== 'ADMIN')) return { name: 'home' }
   } catch (error) {
     reportAccountError(error)
     return { name: 'login' }

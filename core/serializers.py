@@ -22,11 +22,11 @@ class PaginationSerializer(serializers.Serializer):
 
 
 class SimilarityField(serializers.FloatField):
-    """应用与知识库的命中测试只接受 0 到 1 之间的有限数值。"""
+    """只接受有限的相似度，混合检索可显式指定上限为 2。"""
 
     def __init__(self, **kwargs):
         """统一相似度范围，各接口可自行指定默认值。"""
-        super().__init__(min_value=0, max_value=1, **kwargs)
+        super().__init__(min_value=0, max_value=kwargs.pop('max_value', 1), **kwargs)
 
     def to_internal_value(self, data):
         """NaN 与上下界比较均为假，需在范围校验前显式排除。"""

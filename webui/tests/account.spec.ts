@@ -11,6 +11,7 @@ const passwords = { password, re_password: password }
 
 /** 记录提交内容以核对接口契约，所有测试均不发真实邮件。 */
 async function mockApi(page: Page) {
+  await page.route('**/api/profile', route => route.fulfill({ json: { code: 200, message: 'success', data: { allow_registration: true, version: 'test' } } }))
   const calls: { path: string; body: unknown; authorization?: string }[] = []
   // 导航页面会加载本人的应用、数据集和团队。账户测试期间不访问本机业务数据。
   await page.route(url => /^\/api\/(application|dataset|team)(\/|$)/.test(url.pathname), async route => {

@@ -17,4 +17,5 @@ urlpatterns = [
     ],
     path('model', views.Models.as_view(), name='models'),
     path('model/<uuid:model_id>', views.ModelDetail.as_view(), name='model'),
+    path('model/<uuid:model_id>/meta', views.ModelMeta.as_view(), name='model_meta'),
 ]

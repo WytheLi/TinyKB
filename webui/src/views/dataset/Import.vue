@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Button, Card, Empty, Form, FormItem, Input, InputNumber, RadioButton, RadioGroup, Result, Select, Space, Spin, Steps, Switch, Textarea, UploadDragger, message } from 'ant-design-vue'
+import { Button, Card, Checkbox, Empty, Form, FormItem, Input, InputNumber, Pagination, RadioButton, RadioGroup, Result, Select, Space, Spin, Steps, Switch, Textarea, UploadDragger, message } from 'ant-design-vue'
 import type { UploadFile } from 'ant-design-vue'
 import { InboxOutlined } from '@ant-design/icons-vue'
 import * as api from '@/api/datasets'
-import type { Preview } from '@/api/datasets'
+import type { ImportedDocument, Preview, PreviewParagraph } from '@/api/datasets'
 
 const route = useRoute()
 const router = useRouter()
@@ -19,6 +19,41 @@ const files = ref<UploadFile[]>([])
 const previews = ref<Preview[]>([])
 const active = ref(0)
 const current = computed(() => previews.value[active.value])
+const summary = ref<ImportedDocument[]>([])
+const page = ref(1)
+const pageSize = 20
+const offset = computed(() => (page.value - 1) * pageSize)
+const pageRows = computed(() => current.value?.content.slice(offset.value, offset.value + pageSize) || [])
+const totals = computed(() => summary.value.reduce((acc, row) => ({
+  paragraphs: acc.paragraphs + row.paragraph_count,
+  chars: acc.chars + row.char_length
+}), { paragraphs: 0, chars: 0 }))
+
+/** 标题默认跟随编辑，用户手动调整后尊重自定义的问题列表。 */
+function previewQuestions(row: PreviewParagraph) {
+  const title = row.title?.trim()
+  return row.problem_list ?? (title ? [title] : [])
+}
+
+/** 自定义问题去除首尾空白、空项和重复项。 */
+function setQuestions(row: PreviewParagraph, values: string[]) {
+  row.problem_list = [...new Set(values.map(value => value.trim()).filter(Boolean))]
+}
+
+/** 移除末页最后一项时返回上一页。 */
+function removeRow(index: number) {
+  current.value?.content.splice(offset.value + index, 1)
+  if (page.value > 1 && !pageRows.value.length) page.value--
+}
+
+/** 新增分段后自动转到末页，方便继续录入。 */
+function addRow() {
+  if (!current.value) return
+  current.value.content.push({ title: '', content: '' })
+  page.value = Math.ceil(current.value.content.length / pageSize)
+}
+
+const titleAsProblem = ref(false)
 const advanced = ref(false)
 const options = ref<{key: string; value: string}[]>([])
 const rules = reactive({ patterns: [] as string[], limit: 500, with_filter: true })
@@ -39,6 +74,8 @@ async function preview() {
     step.value = 1
     return
   }
+  if (files.value.length > 50) return message.warning('每次最多上传 50 个文件')
+  if (files.value.some(item => (item.size || 0) > 100 * 1024 * 1024)) return message.warning('单个文件最多 100 MB')
   const form = new FormData()
   for (const item of files.value) form.append('file', item.originFileObj || item as unknown as File)
   if (advanced.value) {
@@ -50,6 +87,7 @@ async function preview() {
   try {
     previews.value = await api.split(form)
     active.value = 0
+    page.value = 1
     step.value = 1
   } catch { return } finally { busy.value = false }
 }
@@ -60,13 +98,19 @@ async function save() {
   if (previews.value.some(doc => !doc.name.trim() || !doc.content.length || doc.content.some(row => !row.content.trim()))) {
     return message.warning('请检查文档名称和段落内容，每篇文档至少需要一个有效段落')
   }
+  if (titleAsProblem.value && previews.value.some(doc =>
+    doc.content.some(row => previewQuestions(row).some(value => value.length > 256)))) {
+    return message.warning('每个关联问题最多 256 个字符')
+  }
   busy.value = true
   try {
     if (creating) {
-      const result = web.value ? await api.createWeb(info) : await api.create(info.name, info.desc, previews.value)
+      const result = web.value ? await api.createWeb(info) : await api.create(info.name, info.desc, previews.value, titleAsProblem.value)
       id.value = result.id
+      summary.value = result.document_list || []
     } else {
-      await api.batch(id.value, previews.value)
+      const result = await api.batch(id.value, previews.value, titleAsProblem.value)
+      summary.value = Array.isArray(result) ? result : []
     }
     step.value = 2
   } catch { return } finally { busy.value = false }
@@ -94,10 +138,10 @@ async function save() {
           </FormItem>
         </template>
         <FormItem v-if="!web" label="本地文档">
-          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple accept=".md,.txt,.markdown,.csv,.html">
+          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple accept=".md,.txt,.markdown,.csv,.html,.log,.docx,.pdf">
             <p class="ant-upload-drag-icon"><InboxOutlined /></p>
             <p>拖入文件或点击选择文档</p>
-            <p class="wk-muted">支持批量导入文本和 Markdown 文件{{ creating ? '，也可以先创建空数据集' : '' }}</p>
+            <p class="wk-muted">支持 TXT、Markdown、CSV、LOG、HTML、DOCX 和 PDF，每次最多 50 个文件，每个文件最多 100 MB{{ creating ? '，也可以先创建空数据集' : '' }}</p>
           </UploadDragger>
         </FormItem>
         <Button type="primary" :loading="busy" html-type="submit">下一步</Button>
@@ -124,19 +168,26 @@ async function save() {
               <FormItem label="段落字符上限"><InputNumber v-model:value="rules.limit" :min="50" :max="4096" /></FormItem>
               <FormItem label="过滤多余空白"><Switch v-model:checked="rules.with_filter" /></FormItem>
             </Form>
+            <p class="rebuild"><Checkbox v-model:checked="titleAsProblem">添加分段标题为关联问题</Checkbox></p>
             <Button block class="rebuild" :disabled="busy" @click="preview">重新预览</Button>
             <p class="wk-muted">重新预览会覆盖下方手动编辑的分段。</p>
           </div>
           <div class="preview">
-            <Select v-model:value="active" style="width:100%" :options="previews.map((doc, index) => ({ label: doc.name, value: index }))" />
+            <Select v-model:value="active" @change="page = 1" style="width:100%" :options="previews.map((doc, index) => ({ label: doc.name, value: index }))" />
             <template v-if="current">
+              <Input v-model:value="current.name" :maxlength="150" placeholder="文档名称" class="part" />
               <p class="wk-muted">共 {{ current.content.length }} 段，可直接编辑标题和正文。</p>
-              <Card v-for="(row, index) in current.content" :key="index" size="small" class="part">
+              <Card v-for="(row, index) in pageRows" :key="offset + index" size="small" class="part">
                 <Input v-model:value="row.title" placeholder="段落标题" :maxlength="256" :bordered="false" />
                 <Textarea v-model:value="row.content" :maxlength="4096" :auto-size="{ minRows: 2, maxRows: 9 }" />
-                <Button danger type="link" size="small" @click="current?.content.splice(index, 1)">删除分段</Button>
+                <Select v-if="titleAsProblem" mode="tags" placeholder="按回车添加关联问题" class="part" style="width:100%"
+                  :value="previewQuestions(row)" @change="values => setQuestions(row, values as string[])" />
+                <span class="wk-muted">{{ row.content.length }} 个字符</span>
+                <Button danger type="link" size="small" @click="removeRow(index)">删除分段</Button>
               </Card>
-              <Button @click="current.content.push({ title: '', content: '' })">添加分段</Button>
+              <Button @click="addRow">添加分段</Button>
+              <Pagination v-model:current="page" :total="current.content.length" :page-size="pageSize"
+                :show-size-changer="false" hide-on-single-page size="small" class="part" />
             </template>
           </div>
         </div>
@@ -147,6 +198,17 @@ async function save() {
         </Space>
       </template>
       <Result v-else status="success" :title="creating ? '数据集已创建' : '文档已导入'">
+        <template v-if="summary.length" #subTitle>
+          共 {{ summary.length }} 篇文档，{{ totals.paragraphs.toLocaleString() }} 个分段，{{ totals.chars.toLocaleString() }} 个字符
+        </template>
+        <div v-if="summary.length">
+          <Card v-for="item in summary" :key="item.id" size="small" class="part">
+            <strong>{{ item.name }}</strong>
+            <span class="wk-muted"> · {{ item.paragraph_count }} 个分段 · {{ item.char_length.toLocaleString() }} 个字符 ·
+              {{ item.status === '1' ? '已完成' : item.status === '2' ? '导入失败' : '导入中' }}
+            </span>
+          </Card>
+        </div>
         <template #extra>
           <Button type="primary" @click="router.push(destination)">查看文档</Button>
           <Button @click="router.push('/dataset')">返回数据集</Button>

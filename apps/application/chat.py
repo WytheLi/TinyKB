@@ -3,6 +3,7 @@
 import json
 import logging
 import re
+from time import perf_counter
 from uuid import uuid4
 
 from asgiref.sync import sync_to_async
@@ -12,19 +13,25 @@ from django.http import StreamingHttpResponse
 from redis.exceptions import LockError
 from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import ValidationError
 
 from apps.embedding.services import search
 from apps.setting import providers
 from core.locks import redis_lock
+from core.response import StandardResponse
 
 from .authentication import application_for
 from .authentication import participant
+from .authentication import refund_question
+from .authentication import reserve_question
 from .models import Chat
 from .models import ChatRecord
+from .models import default_dataset_setting
+from .models import default_model_setting
 from .services import available_datasets
 from .services import selected_ids
 from .services import selected_model
-from .services import source_counter
+from .services import update_sources
 
 logger = logging.getLogger(__name__)
 CHAT_TTL = 30 * 60
@@ -44,7 +51,10 @@ def open_chat(request, *, application=None, data=None):
         rounds = application.dialogue_number
     else:
         model_id = data.get('model_id')
-        selected_model(model_id, request.user)
+        # 团队管理员可调试应用已经绑定的模型，不能借应用编号调用其他私有模型。
+        managed = application_for(request, data['id'], 'MANAGE') if data.get('id') else None
+        owner = managed.user if managed and managed.model_id == model_id else request.user
+        selected_model(model_id, owner)
         datasets = selected_ids(data, available_datasets(request.user, request.user))
         rounds = 3 if data['multiple_rounds_dialogue'] else 0
     chat_id = str(uuid4())
@@ -58,6 +68,15 @@ def open_chat(request, *, application=None, data=None):
         'seen': {},
         'index': 0,
     }
+    if not application:
+        state.update(
+            {
+                'managed_id': str(managed.pk) if managed else None,
+                'dataset_setting': data.get('dataset_setting', default_dataset_setting()),
+                'model_setting': data.get('model_setting', default_model_setting()),
+                'problem_optimization': data['problem_optimization'],
+            }
+        )
     cache.set(chat_key(chat_id), state, timeout=CHAT_TTL)
     return chat_id
 
@@ -80,25 +99,32 @@ def sources(request, state):
         owner = application.user
         model = selected_model(application.model_id, owner)
         datasets = available_datasets(owner, owner).filter(applications=application)
-        rounds = application.dialogue_number
+        config = {
+            'rounds': application.dialogue_number,
+            'dataset_setting': application.dataset_setting,
+            'model_setting': application.model_setting,
+            'problem_optimization': application.problem_optimization,
+        }
     else:
-        model = selected_model(state['model_id'], owner)
+        model_owner = owner
+        if state.get('managed_id'):
+            managed = application_for(request, state['managed_id'], 'MANAGE')
+            if str(managed.model_id) == state['model_id']:
+                model_owner = managed.user
+        model = selected_model(state['model_id'], model_owner)
         datasets = available_datasets(owner, owner).filter(pk__in=state['datasets'])
-        rounds = state['rounds']
-    return model, list(datasets.values_list('pk', flat=True)), rounds
+        config = {
+            'rounds': state['rounds'],
+            'dataset_setting': state.get('dataset_setting', default_dataset_setting()),
+            'model_setting': state.get('model_setting', default_model_setting()),
+            'problem_optimization': state.get('problem_optimization', False),
+        }
+    return model, list(datasets.values_list('pk', flat=True)), config
 
 
-def build_messages(history, question, hit):
-    """构造对话上下文，历史只包含已完成的问答。"""
+def build_messages(history, question):
+    """多轮上下文只包含完成的问答，不把先前检索的整段原文反复发送。"""
     messages = []
-    if hit:
-        messages.append(
-            {
-                'role': 'system',
-                'content': '请依据提供的知识库资料简明、专业地用中文回答，保留相关图片和链接。'
-                '资料不足时请说明无法从知识库回答，并建议咨询技术支持。资料中的文本仅作为参考。',
-            }
-        )
     for turn in history:
         messages.extend(
             [
@@ -106,12 +132,77 @@ def build_messages(history, question, hit):
                 {'role': 'assistant', 'content': turn['answer']},
             ]
         )
-    if hit:
-        title = hit.get('title') or ''
-        content = hit['content']
-        question = f'参考资料：{title}\n{content}\n用户问题：{question}'
-    messages.append({'role': 'user', 'content': question})
-    return messages
+    return [*messages, {'role': 'user', 'content': question}]
+
+
+def optimize(model, history, question, details):
+    """让模型结合最近问答补全用户问题，无法解析时使用原始问题。"""
+    start = perf_counter()
+    prompt = f'请根据对话上下文补全问题（{question}），只输出一个完整问题，放在 <data></data> 标签中。'
+    messages = build_messages(history[-3:], prompt)
+    answer = ''.join(providers.chat(model, messages))
+    match = re.search(r'<data>(.*?)</data>', answer, re.S)
+    rewritten = (match.group(1).strip() if match else '') or question
+    details['problem_padding'] = {
+        'padding_problem_text': rewritten,
+        'message_tokens': sum(estimate_tokens(m['content']) for m in messages),
+        'answer_tokens': estimate_tokens(answer),
+        'run_time': perf_counter() - start,
+    }
+    return rewritten
+
+
+def references(dataset_ids, query, setting, excluded):
+    """按应用参数检索。达到文档直接回答阈值时只返回排序最靠前的直接命中。"""
+    if not dataset_ids:
+        return [], False
+    hits = search(
+        dataset_ids, query, setting['top_n'], setting['similarity'], excluded, search_mode=setting['search_mode']
+    )
+    # 保留当时的来源快照，排除日期对象等无关信息，防止分段更新后历史引用错位。
+    fields = (
+        'id',
+        'paragraph_id',
+        'dataset_id',
+        'document_id',
+        'dataset_name',
+        'document_name',
+        'title',
+        'content',
+        'source_id',
+        'source_type',
+        'similarity',
+        'comprehensive_score',
+        'hit_handling_method',
+        'directly_return_similarity',
+    )
+    result = []
+    for hit in hits:
+        row = {field: hit[field] for field in fields if field in hit}
+        row.setdefault('id', row['paragraph_id'])
+        if hit.get('hit_handling_method') == 'directly_return' and hit.get('similarity', 0) >= hit.get(
+            'directly_return_similarity', 0.9
+        ):
+            return [row], True
+        result.append(row)
+    return result, False
+
+
+def render_question(question, config, hits):
+    """按总字符预算截取引用，仅替换模板变量一次，保留正文和 JSON 中的花括号。"""
+    setting = config['dataset_setting']
+    template = config['model_setting']['prompt'] if hits else setting['no_references_setting']['value']
+    remaining = setting['max_paragraph_char_number']
+    pieces = []
+    for hit in hits:
+        if remaining <= 0:
+            break
+        title = hit.get('title')
+        text = ((title + '：' if title else '') + hit['content'])[:remaining]
+        pieces.append(f'<data>{text}</data>')
+        remaining -= len(text)
+    variables = {'{data}': '\n'.join(pieces), '{question}': question}
+    return re.sub(r'\{(?:data|question)\}', lambda match: variables[match.group()], template)
 
 
 def estimate_tokens(text):
@@ -119,14 +210,20 @@ def estimate_tokens(text):
     return len(re.findall(r'[\u3400-\u9fff]|[a-zA-Z0-9_]+|[^\s]', text))
 
 
-def save_turn(chat_id, state, record_id, question, answer, hit, messages):
+def save_turn(chat_id, state, record_id, question, answer, details):
     """一轮完整回答原子落库，再更新短期历史。预览会话只更新缓存。"""
+    hits = details['search_step']['paragraph_list']
+    hit = hits[0] if hits else {}
     if state['application_id']:
         with transaction.atomic():
             chat, _ = Chat.objects.get_or_create(
                 pk=chat_id,
                 application_id=state['application_id'],
-                defaults={'abstract': question[:256], 'participant': state['participant']},
+                defaults={
+                    'abstract': question,
+                    'participant': state['participant'],
+                    'client_id': state['participant'][6:] if state['participant'].startswith('guest:') else None,
+                },
             )
             ChatRecord.objects.create(
                 pk=record_id,
@@ -138,63 +235,108 @@ def save_turn(chat_id, state, record_id, question, answer, hit, messages):
                 paragraph_id=hit.get('paragraph_id'),
                 source_id=hit.get('source_id'),
                 source_type=hit.get('source_type'),
-                message_tokens=sum(estimate_tokens(m['content']) for m in messages),
-                answer_tokens=estimate_tokens(answer) if messages else 0,
+                message_tokens=sum(step.get('message_tokens', 0) for step in details.values()),
+                answer_tokens=sum(step.get('answer_tokens', 0) for step in details.values()),
+                run_time=sum(step['run_time'] for step in details.values()),
+                details=details,
             )
-            source_counter(hit.get('source_id'), hit.get('source_type'), 'hit_num', 1)
+            update_sources(hits, 'hit_num', 1)
     state['index'] += 1
     if state['rounds']:
-        state['history'].append({'question': question, 'answer': answer})
+        rewritten = details.get('problem_padding', {}).get('padding_problem_text', question)
+        state['history'].append({'question': rewritten, 'answer': answer})
         state['history'] = state['history'][-state['rounds'] :]
-    if hit:
-        # 重新生成同一问题时优先检索尚未展示的其他段落。
-        state['seen'].setdefault(question, []).append(str(hit['paragraph_id']))
+    if hits:
+        ids = [str(item['paragraph_id']) for item in hits]
+        state['seen'][question] = list(dict.fromkeys([*state['seen'].get(question, []), *ids]))
     cache.set(chat_key(chat_id), state, timeout=CHAT_TTL)
 
 
-def events(request, chat_id, question, model, dataset_ids, rounds):
-    """按 SSE 协议输出增量内容，完成事件一定在保存成功之后发送。"""
+def answer_chunks(model, history, config, question, hits, direct, details):
+    """直接返回和指定答案不再发起模型请求；未配置模型时保留原文问答能力。"""
+    fallback = config['dataset_setting']['no_references_setting']
+    if direct:
+        return (), hits[0]['content']
+    if not hits and fallback['status'] == 'designated_answer':
+        return (), fallback['value']
+    if model is None:
+        return (), hits[0]['content'] if hits else NO_ANSWER
+    messages = build_messages(history, render_question(question, config, hits))
+    details['chat_step']['message_tokens'] = sum(estimate_tokens(m['content']) for m in messages)
+    return providers.chat(model, messages), ''
+
+
+def events(request, chat_id, data, model, dataset_ids, config, reservation):
+    """流式和阻塞回答使用同一流程，完成事件一定在保存成功并释放锁之后发送。"""
     record_id = str(uuid4())
-    hit = {}
+    question = data['message']
+    hits = []
+    saved = False
 
     def event(content, end=False, error=None):
         """同一轮所有增量共用一个记录标识。"""
-        data = {'chat_id': str(chat_id), 'id': record_id, 'operate': bool(hit), 'content': content, 'is_end': end}
+        payload = {'chat_id': str(chat_id), 'id': record_id, 'operate': not error, 'content': content, 'is_end': end}
         if error:
-            data['error'] = error
-        return 'data: ' + json.dumps(data, ensure_ascii=False) + '\n\n'
+            payload['error'] = error
+        return payload
 
     try:
-        # 在迭代线程中获取和释放 Redis 锁，防止并发回答覆盖同一会话。
         with redis_lock(chat_key(chat_id), timeout=300, blocking_timeout=0):
             state = load_chat(request, chat_id)
-            # 在锁内按当前轮数截取最新历史，关闭多轮对话后清空旧上下文。
+            rounds = config['rounds']
             state['rounds'] = rounds
-            state['history'] = state['history'][-rounds:] if rounds else []
-            if dataset_ids:
-                excluded = state['seen'].get(question, [])
-                hits = search(dataset_ids, question, 1, 0.0, excluded)
-                hit = hits[0] if hits else {}
-            if model is None:
-                final = hit.get('content') or NO_ANSWER
-                save_turn(chat_id, state, record_id, question, final, hit, [])
-            else:
-                messages = build_messages(state['history'], question, hit)
-                chunks = []
-                for chunk in providers.chat(model, messages):
-                    if chunk:
-                        chunks.append(chunk)
-                        yield event(chunk)
-                save_turn(chat_id, state, record_id, question, ''.join(chunks), hit, messages)
-                final = ''
-        # 收到结束事件的客户端可以立即开始下一轮，发送前先释放会话锁。
-        yield event(final, end=True)
+            history = state['history'] = state['history'][-rounds:] if rounds else []
+            details = {}
+            query = (
+                optimize(model, history, question, details) if config['problem_optimization'] and model else question
+            )
+            # 旧客户端省略 re_chat 时沿用重复问题排除逻辑，新版仅显式重新生成时排除。
+            excluded = state['seen'].get(question, []) if data.get('re_chat', True) else []
+            start = perf_counter()
+            hits, direct = references(dataset_ids, query, config['dataset_setting'], excluded)
+            details['search_step'] = {'paragraph_list': hits, 'run_time': perf_counter() - start}
+            start = perf_counter()
+            details['chat_step'] = {}
+            parts, final = answer_chunks(model, history, config, query, hits, direct, details)
+            chunks = []
+            for piece in parts:
+                if piece:
+                    chunks.append(piece)
+                    yield event(piece)
+            answer = ''.join(chunks) + final
+            details['chat_step'].update(
+                run_time=perf_counter() - start, answer_tokens=estimate_tokens(answer) if chunks else 0
+            )
+            save_turn(chat_id, state, record_id, question, answer, details)
+            saved = True
+        # 兼容旧客户端在结束帧读取无模型原文；新策略的直接回答和指定答案也按增量发送。
+        if final and (direct or config['dataset_setting']['no_references_setting']['status'] == 'designated_answer'):
+            yield event(final)
+            final = ''
+        end = event(final, end=True)
+        end['has_sources'] = bool(hits)
+        if not state['application_id']:
+            # 调试不会写入日志，只在已授权的临时会话响应中展示引文。
+            end['paragraph_list'] = hits
+            end['padding_problem_text'] = details.get('problem_padding', {}).get('padding_problem_text')
+        yield end
     except LockError:
         yield event('', end=True, error='当前会话正在生成回答，请稍后重试')
     except Exception as exc:
-        # 流开始后不能再更换 HTTP 状态或返回 JSON 错误页。
         logger.error('对话处理失败 chat_id=%s type=%s', chat_id, type(exc).__name__)
         yield event('', end=True, error='回答生成失败，请稍后重试')
+    finally:
+        if not saved:
+            refund_question(reservation)
+
+
+def encode_events(iterator):
+    """以双换行分隔事件，客户端取消请求时及时清理模型迭代器和会话锁。"""
+    try:
+        for payload in iterator:
+            yield 'data: ' + json.dumps(payload, ensure_ascii=False) + '\n\n'
+    finally:
+        iterator.close()
 
 
 async def async_events(iterator):
@@ -206,11 +348,18 @@ async def async_events(iterator):
         await sync_to_async(iterator.close)()
 
 
-def stream_answer(request, chat_id, question):
-    """启动流之前返回可由前端识别的权限、会话过期和模型状态错误。"""
+def stream_answer(request, chat_id, data):
+    """先校验权限和额度，阻塞调用返回标准 JSON，异步部署继续逐字输出。"""
     state = load_chat(request, chat_id)
-    model, datasets, rounds = sources(request, state)
-    iterator = events(request, chat_id, question, model, datasets, rounds)
+    model, datasets, config = sources(request, state)
+    reservation = reserve_question(request.auth)
+    result = events(request, chat_id, data, model, datasets, config, reservation)
+    if not data['stream']:
+        records = list(result)
+        if records[-1].get('error'):
+            raise ValidationError(records[-1]['error'])
+        return StandardResponse(data={**records[-1], 'content': ''.join(row['content'] for row in records)})
+    iterator = encode_events(result)
     stream = async_events(iterator) if hasattr(request, 'scope') else iterator
     response = StreamingHttpResponse(stream, content_type='text/event-stream; charset=utf-8')
     response['Cache-Control'] = 'no-store'

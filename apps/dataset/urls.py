@@ -11,9 +11,30 @@ DOCUMENT = DOCUMENTS + '/<uuid:document_id>'
 PARAGRAPHS = DOCUMENT + '/paragraph'
 PARAGRAPH = PARAGRAPHS + '/<uuid:paragraph_id>'
 PROBLEMS = PARAGRAPH + '/problem'
+QUESTIONS = DATASET + '/problem'
+QUESTION = QUESTIONS + '/<uuid:problem_id>'
 PAGE = '/<int:current_page>/<int:page_size>'
 
 urlpatterns = [
+    path('dataset/tasks/<uuid:task_id>', views.WebJob.as_view(), name='web_job'),
+    path('image', views.UploadImage.as_view(), name='upload_image'),
+    path('image/<uuid:image_id>', views.ReadImage.as_view(), name='image'),
+    path(QUESTIONS, views.QuestionLibrary.as_view(), name='questions'),
+    path(QUESTIONS + PAGE, views.QuestionPage.as_view(), name='question_page'),
+    path(QUESTIONS + '/_batch', views.BatchQuestions.as_view(), name='question_batch'),
+    path(QUESTION, views.QuestionDetail.as_view(), name='question'),
+    path(QUESTION + '/paragraph', views.QuestionParagraphs.as_view(), name='question_paragraphs'),
+    path(DOCUMENTS + '/web', views.WebDocuments.as_view(), name='web_documents'),
+    path(DOCUMENTS + '/batch_hit_handling', views.BatchHitHandling.as_view(), name='document_hits'),
+    path(DOCUMENTS + '/migrate/<uuid:target_dataset_id>', views.MoveDocuments.as_view(), name='move_documents'),
+    path(PARAGRAPHS + '/_batch', views.BatchParagraphs.as_view(), name='paragraph_batch'),
+    path(
+        PARAGRAPHS + '/migrate/dataset/<uuid:target_dataset_id>/document/<uuid:target_document_id>',
+        views.MoveParagraphs.as_view(),
+        name='move_paragraphs',
+    ),
+    path(PROBLEMS + '/<uuid:problem_id>/association', views.Associate.as_view(), name='associate'),
+    path(PROBLEMS + '/<uuid:problem_id>/un_association', views.Disassociate.as_view(), name='disassociate'),
     path('dataset', views.Datasets.as_view(), name='dataset'),
     path('dataset/web', views.WebDataset.as_view(), name='web'),
     path('dataset' + PAGE, views.DatasetPage.as_view(), name='dataset_page'),

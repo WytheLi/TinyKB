@@ -23,6 +23,13 @@ class Type(models.TextChoices):
     WEB = '1', 'Web 站点'
 
 
+class HitHandlingMethod(models.TextChoices):
+    """命中段落后交给模型优化或直接返回原文。"""
+
+    OPTIMIZATION = 'optimization', '模型优化'
+    DIRECT = 'directly_return', '直接返回'
+
+
 class Dataset(BaseModel):
     """保存知识库的所有者和站点同步设置。"""
 
@@ -34,6 +41,8 @@ class Dataset(BaseModel):
     meta = models.JSONField(default=dict, blank=True)
 
     class Meta:
+        """知识库列表优先展示最近创建的记录。"""
+
         db_table = 'dataset'
         ordering = ('-created_at', 'id')
 
@@ -44,6 +53,10 @@ class Document(BaseModel):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     dataset = models.ForeignKey(Dataset, on_delete=models.CASCADE, related_name='documents')
     name = models.CharField(max_length=150)
+    hit_handling_method = models.CharField(
+        max_length=20, choices=HitHandlingMethod.choices, default=HitHandlingMethod.OPTIMIZATION
+    )
+    directly_return_similarity = models.FloatField(default=0.9)
     char_length = models.PositiveIntegerField(default=0)
     status = models.CharField(max_length=1, choices=Status.choices, default=Status.EMBEDDING)
     is_active = models.BooleanField(default=True)
@@ -51,6 +64,8 @@ class Document(BaseModel):
     meta = models.JSONField(default=dict, blank=True)
 
     class Meta:
+        """文档分页以主键区分同一时间导入的文档。"""
+
         db_table = 'document'
         ordering = ('-created_at', 'id')
 
@@ -59,35 +74,70 @@ class Source(BaseModel):
     """共享知识库外键、命中计数和用户反馈。"""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name='%(class)ss')
     dataset = models.ForeignKey(Dataset, on_delete=models.CASCADE, related_name='%(class)ss')
     hit_num = models.PositiveIntegerField(default=0)
     star_num = models.PositiveIntegerField(default=0)
     trample_num = models.PositiveIntegerField(default=0)
 
     class Meta:
+        """命中和反馈计数由具体来源表存储。"""
+
         abstract = True
 
 
 class Paragraph(Source):
     """段落是检索结果和问答引用的单位。"""
 
+    document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name='%(class)ss')
+    problems = models.ManyToManyField('Problem', through='ProblemParagraphMapping', related_name='paragraphs')
     content = models.CharField(max_length=4096)
     title = models.CharField(max_length=256, default='', blank=True)
     status = models.CharField(max_length=1, choices=Status.choices, default=Status.EMBEDDING)
     is_active = models.BooleanField(default=True)
 
     class Meta:
+        """按导入顺序展示文档分段。"""
+
         db_table = 'paragraph'
         ordering = ('created_at', 'id')
 
 
 class Problem(Source):
-    """不同提问方式可以指向同一段落。"""
+    """问题按知识库去重，可以暂不关联任何段落。"""
 
-    paragraph = models.ForeignKey(Paragraph, on_delete=models.CASCADE, related_name='problems')
     content = models.CharField(max_length=256)
 
     class Meta:
+        """同一知识库中相同内容的问题只保留一条。"""
+
         db_table = 'problem'
         ordering = ('created_at', 'id')
+        constraints = [models.UniqueConstraint(fields=('dataset', 'content'), name='dataset_problem_unique')]
+
+
+class ProblemParagraphMapping(BaseModel):
+    """段落与问题的多对多关系，所属文档和知识库直接从段落读取。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    paragraph = models.ForeignKey(Paragraph, on_delete=models.CASCADE)
+    problem = models.ForeignKey(Problem, on_delete=models.CASCADE)
+
+    class Meta:
+        """防止同一段落重复关联问题。"""
+
+        db_table = 'problem_paragraph_mapping'
+        constraints = [models.UniqueConstraint(fields=('paragraph', 'problem'), name='paragraph_problem_unique')]
+
+
+class Image(BaseModel):
+    """保存可由阅读页面直接引用的图片及校验后的媒体类型。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    image = models.BinaryField()
+    image_name = models.CharField(max_length=256)
+    content_type = models.CharField(max_length=32)
+
+    class Meta:
+        """图片与文档正文分别存储。"""
+
+        db_table = 'dataset_image'

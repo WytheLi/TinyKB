@@ -6,6 +6,8 @@ from django.conf import settings
 from django.core.mail import send_mail
 from django.template.loader import render_to_string
 
+from apps.common.email_settings import smtp_connection
+from apps.common.models import MailConfiguration
 from core.exceptions import AppApiException
 from core.stat_code import StatCode
 
@@ -17,10 +19,12 @@ def send_verification_email(email, action, code):
     minutes = settings.VERIFICATION_CODE_EXPIRE_TIME // 60
     html = render_to_string('users/verification.html', {'action': action, 'code': code, 'minutes': minutes})
     try:
+        config = MailConfiguration.objects.filter(pk=1).first()
         sent = send_mail(
             subject=f'【TinyKB】{action}验证码',
             message=f'您正在{action}，验证码为 {code}，{minutes} 分钟内有效。如非本人操作，请忽略此邮件。',
-            from_email=settings.DEFAULT_FROM_EMAIL,
+            from_email=config.from_email if config else settings.DEFAULT_FROM_EMAIL,
+            connection=smtp_connection(config) if config else None,
             recipient_list=[email],
             html_message=html,
         )

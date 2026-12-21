@@ -1,15 +1,23 @@
 """管理应用、分享链接、集成密钥及应用知识库。"""
 
+import json
+from pathlib import Path
+
 from django.db import transaction
+from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
+from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.parsers import MultiPartParser
 from rest_framework.views import APIView
 
 from apps.common.views import PublicView
+from apps.dataset.images import save_image
 from apps.dataset.services import annotated_datasets
 from apps.dataset.services import dataset_data
 from apps.embedding.services import search
+from apps.setting.models import Model
 from core.pagination import page
 from core.permissions import WorkspacePermission
 from core.response import StandardResponse
@@ -23,15 +31,19 @@ from .authentication import ApplicationAuth
 from .authentication import ApplicationAuthentication
 from .authentication import ChatPermission
 from .authentication import application_for
+from .authentication import apply_cross_origin
 from .authentication import exchange_access_token
 from .models import ApplicationAccessToken
 from .models import ApplicationApiKey
 from .models import new_access_token
 from .serializers import ApplicationInput
+from .serializers import ApplicationModelSerializer
 from .serializers import ApplicationQuery
 from .serializers import ApplicationSerializer
+from .serializers import EmbedQuery
 from .serializers import ExchangeInput
 from .serializers import HitInput
+from .serializers import IconInput
 from .serializers import KeyInput
 from .serializers import KeySerializer
 from .serializers import LinkInput
@@ -62,6 +74,11 @@ class InvocationView(APIView):
 
     authentication_classes = [ApplicationAuthentication]
     permission_classes = [ChatPermission]
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        """JSON 及流式响应共享密钥的来源授权规则。"""
+        response = super().finalize_response(request, response, *args, **kwargs)
+        return apply_cross_origin(request, response)
 
 
 class Applications(ManagementView):
@@ -109,6 +126,8 @@ class Detail(InvocationView):
     def get(self, request, application_id):
         """只展示当前操作者可关联的知识库。"""
         application = application_for(request, application_id)
+        if isinstance(request.auth, ApplicationAuth) and request.auth.public:
+            raise PermissionDenied('公开链接只能访问聊天页资料')
         return StandardResponse(data=ApplicationSerializer(application_detail(application, request.user)).data)
 
     @extend_schema(tags=['应用'], summary='更新应用', request=ApplicationInput(partial=True), responses=schema.DETAIL)
@@ -145,9 +164,11 @@ class HitTest(InvocationView):
     def get(self, request, application_id):
         """不向没有授权的知识库发送检索请求。"""
         app = application_for(request, application_id)
+        if isinstance(request.auth, ApplicationAuth) and request.auth.public:
+            raise PermissionDenied('公开链接不支持命中测试')
         query = validated(HitInput, request.query_params)
         ids = available_datasets(app.user, app.user).filter(applications=app).values_list('pk', flat=True)
-        hits = search(list(ids), query['query_text'], query['top_number'], query['similarity']) if ids else []
+        hits = search(list(ids), **query) if ids else []
         return StandardResponse(data=hits)
 
 
@@ -181,9 +202,11 @@ class KeyDetail(ManagementView):
     def put(self, request, application_id, api_key_id):
         """状态变更对后续请求立即生效。"""
         key = self.get_key(request, application_id, api_key_id)
-        key.is_active = validated(KeyInput, request.data)['is_active']
+        data = validated(KeyInput, request.data)
+        for field, value in data.items():
+            setattr(key, field, value)
         key.updated_by = request.user
-        key.save(update_fields=['is_active', 'updated_at', 'updated_by'])
+        key.save(update_fields=[*data, 'updated_at', 'updated_by'])
         return StandardResponse(data=KeySerializer(key).data)
 
     @extend_schema(tags=['应用密钥'], summary='删除密钥', responses=ACTION_RESPONSES)
@@ -210,9 +233,10 @@ class AccessLink(ManagementView):
         app = application_for(request, application_id, 'MANAGE')
         data = validated(LinkInput, request.data)
         link, _ = ApplicationAccessToken.objects.select_for_update().get_or_create(application=app)
-        if data['access_token_reset']:
+        if data.pop('access_token_reset'):
             link.access_token = new_access_token()
-        link.is_active = data.get('is_active', link.is_active)
+        for field, value in data.items():
+            setattr(link, field, value)
         link.updated_by = request.user
         link.save()
         return StandardResponse(data=LinkSerializer(link).data)
@@ -225,7 +249,8 @@ class Exchange(PublicView):
     def post(self, request):
         """链接本身不能直接用作会话凭证。"""
         data = validated(ExchangeInput, request.data)
-        return StandardResponse(data=exchange_access_token(data['access_token']))
+        previous = request.headers.get('Authorization', '').rsplit(' ', 1)[-1]
+        return StandardResponse(data=exchange_access_token(data['access_token'], previous))
 
 
 class Profile(InvocationView):
@@ -237,4 +262,56 @@ class Profile(InvocationView):
         if not isinstance(request.auth, ApplicationAuth):
             raise PermissionDenied('请使用应用访问凭证')
         app = application_for(request, request.auth.application_id)
-        return StandardResponse(data=ProfileSerializer(app).data)
+        show_source = request.auth.link.show_source if request.auth.public else True
+        return StandardResponse(data={**ProfileSerializer(app).data, 'show_source': show_source})
+
+
+class AvailableModels(ManagementView):
+    """提供应用设置可用的模型元数据，团队管理员可保留已有绑定。"""
+
+    @extend_schema(tags=['应用'], summary='应用可用模型', responses=schema.RELATED)
+    def get(self, request, application_id):
+        """仅返回可用于问答的模型基本信息，绝不返回凭据。"""
+        app = application_for(request, application_id, 'MANAGE')
+        models = Model.objects.filter(user=app.user, model_type='LLM').defer('credential').order_by('-created_at')
+        if request.user.pk != app.user_id:
+            models = models.filter(pk=app.model_id)
+        return serialized_list(models, ApplicationModelSerializer)
+
+
+class Icon(ManagementView):
+    """应用头像由公共图片服务管理。"""
+
+    parser_classes = [MultiPartParser]
+
+    @extend_schema(tags=['应用'], summary='修改应用图标', request=IconInput, responses=schema.DETAIL)
+    @transaction.atomic
+    def put(self, request, application_id):
+        """先校验应用权限，再保存图片和头像地址。"""
+        app = application_for(request, application_id, 'MANAGE')
+        upload = validated(IconInput, request.data)['file']
+        app.icon = save_image(upload, request.user)
+        app.updated_by = request.user
+        app.save(update_fields=['icon', 'updated_by', 'updated_at'])
+        return StandardResponse(data=ApplicationSerializer(application_detail(app, request.user)).data)
+
+
+class Embed(PublicView):
+    """让外部页面在右下角打开独立聊天窗口。"""
+
+    @extend_schema(
+        tags=['应用分享'], summary='嵌入脚本', parameters=[EmbedQuery], responses={200: OpenApiTypes.STR}, auth=[]
+    )
+    def get(self, request):
+        """脚本从自身 URL 读取参数，避免将外部输入拼入可执行代码。"""
+        query = validated(EmbedQuery, request.query_params)
+        link = get_object_or_404(
+            ApplicationAccessToken, access_token=query['token'], is_active=True, application__user__is_active=True
+        )
+        # 仅将经序列化器校验的允许来源作为 JSON 写入脚本；最终嵌入权限由 iframe 响应头控制。
+        allowed = link.white_list if link.white_active else None
+        script = Path(__file__).with_name('embed.js').read_text(encoding='utf-8')
+        response = HttpResponse(script.replace('/*origins*/null', json.dumps(allowed)), content_type='text/javascript')
+        response['Cache-Control'] = 'no-store'
+        response['Cross-Origin-Resource-Policy'] = 'cross-origin'
+        return response

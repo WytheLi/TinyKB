@@ -9,12 +9,21 @@ import AccountForm from '@/components/AccountForm.vue'
 import { sections } from '@/router'
 import { reportAccountError } from '@/accountError'
 import { useUserStore } from '@/stores/user'
+import { systemProfile } from '@/api/user'
 
 const route = useRoute()
 const router = useRouter()
 const session = useUserStore()
 const passwordOpen = ref(false)
 const loggingOut = ref(false)
+
+/** 打开时读取部署版本，前端包可以在不同环境共用。 */
+async function about() {
+  try {
+    const profile = await systemProfile()
+    Modal.info({ title: '关于 TinyKB', content: '当前版本 ' + profile.version, okText: '关闭' })
+  } catch (error) { reportAccountError(error) }
+}
 
 /** 主动退出，令牌已过期时仍返回登录页，其他失败允许重试。 */
 async function logout() {
@@ -53,6 +62,7 @@ async function logout() {
               <template #icon><LockOutlined /></template>
               修改密码
             </MenuItem>
+            <MenuItem key="about" @click="about">关于 TinyKB</MenuItem>
             <MenuItem key="logout" :disabled="loggingOut" @click="logout">
               <template #icon><LogoutOutlined /></template>
               退出

@@ -7,7 +7,7 @@ import yaml
 from django.apps import apps
 from django.conf import settings
 from django.test import Client
-from django.test import SimpleTestCase
+from django.test import TestCase
 from django.urls import URLPattern
 from django.urls import get_resolver
 from django.urls import resolve
@@ -17,7 +17,7 @@ from apps.common.views import ApiNotFound
 from apps.common.views import webui
 
 
-class CommonViewsTests(SimpleTestCase):
+class CommonViewsTests(TestCase):
     """验证公共视图迁移后仍保持原有路径和路由名。"""
 
     def test_app_routes(self):
@@ -94,7 +94,20 @@ class CommonViewsTests(SimpleTestCase):
         response = component(profile['content']['application/json']['schema'])
         self.assertEqual(set(response['properties']), {'code', 'message', 'data'})
         user = component(response['properties']['data'])
-        self.assertEqual(set(user['properties']), {'id', 'username', 'email'})
+        self.assertEqual(
+            set(user['properties']),
+            {
+                'id',
+                'username',
+                'email',
+                'role',
+                'is_active',
+                'phone',
+                'nick_name',
+                'date_joined',
+                'must_change_password',
+            },
+        )
         register = paths['/api/user/register']['post']['requestBody']
         fields = component(register['content']['application/json']['schema'])['properties']
         for name in ('code', 'password', 're_password'):

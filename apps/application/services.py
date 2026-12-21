@@ -107,6 +107,9 @@ def save_application(user, data, application=None):
         if model and application.user_id != user.pk:
             require_access(model, application.user, 'MODEL')
         application.model = model
+    for field in ('dataset_setting', 'model_setting', 'problem_optimization'):
+        if field in data:
+            setattr(application, field, data[field])
     for field in ('name', 'desc', 'prologue', 'example'):
         if field in data:
             setattr(application, field, data[field] or ([] if field == 'example' else ''))
@@ -146,12 +149,18 @@ def chat_list(application, filters):
     if filters.get('abstract'):
         chats = chats.filter(abstract__icontains=filters['abstract'])
     # 同一个回答可有多条标注，轮数及投票统计需避免关联行重复计数。
-    return chats.annotate(
+    chats = chats.annotate(
         chat_record_count=Count('records', distinct=True),
         star_num=Count('records', filter=Q(records__vote_status=VoteChoices.STAR), distinct=True),
         trample_num=Count('records', filter=Q(records__vote_status=VoteChoices.TRAMPLE), distinct=True),
         mark_sum=Count('records__improvements'),
     ).order_by('-created_at', 'id')
+    conditions = Q()
+    for parameter, field in [('min_star', 'star_num'), ('min_trample', 'trample_num')]:
+        if parameter in filters:
+            test = Q(**{field + '__gte': filters[parameter]})
+            conditions = conditions | test if filters.get('comparer') == 'or' else conditions & test
+    return chats.filter(conditions)
 
 
 def record_list(application, chat_id):
@@ -161,11 +170,12 @@ def record_list(application, chat_id):
     return chat.records.prefetch_related(Prefetch('improvements', queryset=Paragraph.objects.only('pk')))
 
 
-def source_counter(source_id, source_type, field, change):
-    """同步更新实际命中的问题或段落，数据库内原子加减以避免并发覆盖。"""
-    if source_id and str(source_type) in {'0', '1'}:
-        source = Problem if str(source_type) == '0' else Paragraph
-        source.objects.filter(pk=source_id).update(**{field: Greatest(F(field) + change, 0)})
+def update_sources(hits, field, change):
+    """同一问题可能命中多个段落，每轮按类型批量更新去重后的来源。"""
+    for kind, source in [('0', Problem), ('1', Paragraph)]:
+        ids = {hit['source_id'] for hit in hits if str(hit.get('source_type')) == kind and hit.get('source_id')}
+        if ids:
+            source.objects.filter(pk__in=ids).update(**{field: Greatest(F(field) + change, 0)})
 
 
 def get_record(application, chat_id, record_id, *, lock=False):
@@ -189,7 +199,11 @@ def vote(application, chat_id, record_id, status, guest=None):
     if previous != status:
         undo = status == VoteChoices.UN_VOTE
         field = 'star_num' if (previous if undo else status) == VoteChoices.STAR else 'trample_num'
-        source_counter(record.source_id, record.source_type, field, -1 if undo else 1)
+        hits = record.details.get('search_step', {}).get('paragraph_list', [])
+        # 旧记录只存有单一来源字段。
+        update_sources(
+            hits or [{'source_id': record.source_id, 'source_type': record.source_type}], field, -1 if undo else 1
+        )
         record.vote_status = status
         record.save(update_fields=['vote_status', 'updated_at'])
 

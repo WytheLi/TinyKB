@@ -1,9 +1,11 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { Button, Form, FormItem, Input, Modal, Space, Spin, Tag, Textarea, Tooltip, message } from 'ant-design-vue'
+import { Button, Form, FormItem, Input, InputSearch, Modal, Pagination, Space, Spin, Tag, Textarea, Tooltip, Upload, message } from 'ant-design-vue'
 import { EditOutlined, PlusOutlined } from '@ant-design/icons-vue'
 import { api } from '@/api/workspace'
+import Answer from './Answer.vue'
+import { questions, relate } from '@/api/datasets'
 
 interface Paragraph {
   id: string
@@ -14,7 +16,7 @@ interface Paragraph {
 }
 interface Problem { id?: string; content: string }
 
-const emit = defineEmits<{ saved: [record: Paragraph] }>()
+const emit = defineEmits<{ saved: [record: Paragraph]; relationsChanged: [] }>()
 const route = useRoute()
 const visible = ref(false)
 const editing = ref(false)
@@ -23,6 +25,57 @@ const current = ref<Paragraph>()
 const form = reactive({ title: '', content: '' })
 const problems = ref<Problem[]>([])
 const busy = ref(false)
+const choosing = ref(false)
+const query = ref('')
+const choices = ref<Problem[]>([])
+const page = ref(1)
+const total = ref(0)
+const loading = ref(false)
+let request = 0
+
+/** 打开问题库时仅加载当前页候选项，支持在新增分段时预先选择问题。 */
+async function choose(next = 1) {
+  choosing.value = true
+  const id = current.value?.dataset_id || String(route.params.id)
+  const pending = ++request
+  loading.value = true
+  try {
+    const result = await questions(id, query.value.trim(), next, 10)
+    if (pending !== request) return
+    choices.value = result.records
+    page.value = result.current
+    total.value = result.total
+  } catch { return } finally { if (request === pending) loading.value = false }
+}
+
+/** 已选择的问题不能被重复提交。 */
+function includes(item: Problem) {
+  return problems.value.some(value => value.content === item.content)
+}
+
+/** 新增时只维护本地列表，已有段落立即写入多对多关系。 */
+async function associate(item: Problem) {
+  if (busy.value || !item.id || includes(item)) return
+  if (!current.value) problems.value.push({ id: item.id, content: item.content })
+  else await refreshProblems('PUT', item)
+}
+
+/** 将校验通过的图片链接以 Markdown 语法追加到当前分段。 */
+async function uploadImage(file: File) {
+  if (form.content.length > 4042) {
+    message.warning('分段剩余空间不足，请精简正文')
+    return false
+  }
+  const opened = revision
+  const data = new FormData()
+  data.append('file', file)
+  saving.value = true
+  try {
+    const url = await api<string>('/image', 'POST', data)
+    if (opened === revision) form.content += '\n![](' + url + ')'
+  } catch { return false } finally { saving.value = false }
+  return false
+}
 let revision = 0
 const adding = ref(false)
 const question = ref('')
@@ -45,6 +98,10 @@ function open(record?: Paragraph) {
   adding.value = false
   question.value = ''
   problems.value = []
+  query.value = ''
+  choosing.value = false
+  choices.value = []
+  request++
   visible.value = true
   if (record) void refreshProblems()
 }
@@ -59,11 +116,14 @@ async function refreshProblems(method = 'GET', data?: Problem) {
   const url = endpoint.value + '/' + recordId + '/problem'
   busy.value = true
   try {
-    if (method === 'DELETE') await api(url + '/' + data?.id, method)
+    if ((method === 'PUT' || method === 'DELETE') && current.value && data?.id) {
+      await relate(current.value, data.id, method === 'DELETE')
+    }
     if (method === 'POST') await api(url, method, data)
     const result = await api<Problem[]>(url)
     if (opened !== revision) return false
     problems.value = result
+    if (method !== 'GET') emit('relationsChanged')
   } catch { return false } finally {
     if (opened === revision) busy.value = false
   }
@@ -79,6 +139,10 @@ function addQuestion() {
 async function saveQuestion() {
   const content = question.value.trim()
   if (!content || busy.value || !adding.value) return
+  if (includes({ content })) {
+    adding.value = false
+    return
+  }
   if (current.value) {
     if (!await refreshProblems('POST', { content })) return
   } else {
@@ -89,7 +153,7 @@ async function saveQuestion() {
 }
 
 function removeQuestion(item: Problem, index: number) {
-  if (item.id) void refreshProblems('DELETE', item)
+  if (item.id && current.value) void refreshProblems('DELETE', item)
   else problems.value.splice(index, 1)
 }
 
@@ -141,6 +205,9 @@ async function save() {
             <Textarea v-model:value="form.content" :rows="9" placeholder="请输入分段内容" :maxlength="4096" show-count />
           </FormItem>
           <Space class="actions">
+            <Upload :show-upload-list="false" :before-upload="uploadImage" accept="image/png,image/jpeg,image/gif,image/webp">
+              <Button :disabled="saving">插入图片</Button>
+            </Upload>
             <Button :disabled="saving" @click="cancel">取消</Button>
             <Button type="primary" html-type="submit" :loading="saving">{{ current ? '保存' : '提交' }}</Button>
           </Space>
@@ -149,12 +216,13 @@ async function save() {
           <div class="wk-muted">分段标题</div>
           <p>{{ current?.title || '—' }}</p>
           <div class="wk-muted">分段内容</div>
-          <p>{{ current?.content }}</p>
+          <Answer :text="current?.content || ''" />
         </div>
       </section>
       <section class="questions">
         <div class="heading">
           <strong>关联问题</strong>
+          <Button type="link" size="small" :disabled="busy" @click="choose()">问题库</Button>
           <Tooltip title="添加问题">
             <Button type="text" aria-label="添加问题" :disabled="busy" @click="addQuestion"><PlusOutlined /></Button>
           </Tooltip>
@@ -169,6 +237,19 @@ async function save() {
       </section>
     </div>
   </Modal>
+  <Modal v-model:open="choosing" title="从问题库选择" :footer="null" destroy-on-close>
+    <InputSearch v-model:value="query" placeholder="搜索问题内容" allow-clear @search="choose()" />
+    <Spin :spinning="loading">
+      <p v-if="!choices.length && !loading" class="wk-muted">暂无匹配的问题</p>
+      <div v-for="item in choices" :key="item.id" class="choice">
+        <span>{{ item.content }}</span>
+        <Button type="link" :disabled="busy || includes(item)" @click="associate(item)">
+          {{ includes(item) ? '已关联' : '关联' }}
+        </Button>
+      </div>
+      <Pagination v-if="total > 10" :current="page" :total="total" :show-size-changer="false" @change="choose" />
+    </Spin>
+  </Modal>
 </template>
 
 <style scoped>
@@ -180,6 +261,7 @@ async function save() {
 .questions :deep(.ant-tag) { display: flex; align-items: baseline; justify-content: space-between;
   white-space: normal; padding-block: 4px; margin: 8px 0 0; }
 .detail p { white-space: pre-wrap; line-height: 1.75; margin-top: 6px; }
+.choice { display: flex; align-items: center; justify-content: space-between; margin: 10px 0; overflow-wrap: anywhere; }
 .actions { display: flex; justify-content: flex-end; padding-top: 6px; }
 @media (max-width: 650px) {
   .paragraph-layout { grid-template-columns: 1fr; }

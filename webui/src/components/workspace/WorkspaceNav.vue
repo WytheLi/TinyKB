@@ -1,14 +1,17 @@
 <script setup lang="ts">
 import { useRoute } from 'vue-router'
+import { useUserStore } from '@/stores/user'
 import { ArrowLeftOutlined } from '@ant-design/icons-vue'
 
 const route = useRoute()
+const session = useUserStore()
 
 /** 详情页切换时保留同一个资源 ID，文档分段归入文档选项卡。 */
 const menus = {
   application: [['AppOverview', '概览'], ['AppSetting', '设置'], ['AppHitTest', '命中测试'], ['Log', '对话日志']],
-  dataset: [['Document', '文档'], ['DatasetSetting', '设置'], ['DatasetHitTest', '命中测试']],
-  setting: [['setting', '团队管理'], ['template', '模型管理']]
+  dataset: [['Document', '文档'], ['Problem', '问题'], ['DatasetSetting', '设置'], ['DatasetHitTest', '命中测试']],
+  setting: [['setting', '团队管理'], ['template', '模型管理'],
+    ...(session.user?.role === 'ADMIN' ? [['UserManage', '用户管理'], ['EmailSetting', '邮箱设置']] : [])]
 }
 </script>
 

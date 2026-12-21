@@ -4,14 +4,19 @@ from dataclasses import dataclass
 from hashlib import sha256
 from secrets import token_urlsafe
 from uuid import UUID
+from uuid import uuid4
 
 from django.conf import settings
 from django.core.cache import caches
+from django.db import transaction
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from django.utils.cache import patch_vary_headers
 from django.utils.crypto import constant_time_compare
 from rest_framework.authentication import get_authorization_header
 from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import Throttled
 
 from apps.setting.access import require_access
 from core.authentication import JWTTokenAuthentication
@@ -21,6 +26,7 @@ from core.permissions import WorkspacePermission
 from .models import Application
 from .models import ApplicationAccessToken
 from .models import ApplicationApiKey
+from .models import ApplicationPublicAccessClient
 
 
 @dataclass(frozen=True)
@@ -30,6 +36,8 @@ class ApplicationAuth:
     application: Application
     participant: str
     public: bool
+    link: ApplicationAccessToken | None = None
+    key: ApplicationApiKey | None = None
 
     @property
     def application_id(self) -> UUID:
@@ -42,17 +50,25 @@ def fingerprint(value):
     return sha256(value.encode()).hexdigest()
 
 
-def exchange_access_token(access_token):
+def exchange_access_token(access_token, previous=''):
     """公开链接换取独立、限时的访客会话。"""
     link = ApplicationAccessToken.objects.filter(
         access_token=access_token, is_active=True, application__user__is_active=True
     ).first()
     if link is None:
         raise NotFound('无效的访问链接')
+    # 仅复用本应用之前签发的有效客户端标识，客户端不能自行声明访客身份。
+    store = caches['token_cache']
+    session = store.get('visitor:' + fingerprint(previous)) if previous.startswith('chat-') else None
+    client_id = str(uuid4())
+    if session and session['link'] == fingerprint(access_token):
+        client_id = session.get('client_id', client_id)
     token = 'chat-' + token_urlsafe(32)
-    caches['token_cache'].set(
+    # 访客标识跨过当日额度窗口，复用标识仍须提供公开链接，不能延长旧聊天凭证的调用权限。
+    store.set('visitor:' + fingerprint(token), {'client_id': client_id, 'link': fingerprint(access_token)}, 86400)
+    store.set(
         'guest:' + fingerprint(token),
-        {'application_id': str(link.application_id), 'link': fingerprint(access_token)},
+        {'application_id': str(link.application_id), 'link': fingerprint(access_token), 'client_id': client_id},
         timeout=settings.JWT_EXPIRATION_DELTA,
     )
     return token
@@ -72,11 +88,11 @@ class ApplicationAuthentication(JWTTokenAuthentication):
             except UnicodeError as exc:
                 raise AppAuthenticationFailed() from exc
             if token.startswith('application-'):
-                return self._api_key(token)
+                return self._api_key(token, request)
             return self._guest(token)
         return super().authenticate(request)
 
-    def _api_key(self, token):
+    def _api_key(self, token, request):
         """每次调用复核密钥状态和签发人的应用管理权限。"""
         key = (
             ApplicationApiKey.objects.select_related('application__user', 'user')
@@ -86,7 +102,11 @@ class ApplicationAuthentication(JWTTokenAuthentication):
         if key is None:
             raise AppAuthenticationFailed()
         require_access(key.application, key.user, 'APPLICATION', 'MANAGE')
-        return key.user, ApplicationAuth(key.application, f'key:{key.pk}', False)
+        origin = request.headers.get('Origin')
+        if origin and origin != f'{request.scheme}://{request.get_host()}':
+            if not key.allow_cross_domain or (key.cross_domain_list and origin not in key.cross_domain_list):
+                raise PermissionDenied('当前密钥不允许此来源跨域调用')
+        return key.user, ApplicationAuth(key.application, f'key:{key.pk}', False, key=key)
 
     def _guest(self, token):
         """每次核对公开链接的当前摘要，关闭或重置后旧凭证立即失效。"""
@@ -101,7 +121,73 @@ class ApplicationAuthentication(JWTTokenAuthentication):
         )
         if not link or not constant_time_compare(fingerprint(link.access_token), session['link']):
             raise AppAuthenticationFailed()
-        return link.application.user, ApplicationAuth(link.application, 'guest:' + digest, True)
+        visitor = session.get('client_id') or str(UUID(digest[:32]))
+        return link.application.user, ApplicationAuth(link.application, 'guest:' + visitor, True, link=link)
+
+
+def apply_embedding_policy(request, response):
+    """仅在独立聊天入口声明允许嵌入的来源，未启用白名单的链接保持原行为。"""
+    token = request.path.rstrip('/').rsplit('/', 1)[-1]
+    origins = (
+        ApplicationAccessToken.objects.filter(access_token=token, is_active=True, white_active=True)
+        .values_list('white_list', flat=True)
+        .first()
+    )
+    if origins is not None:
+        response['Content-Security-Policy'] = 'frame-ancestors ' + (' '.join(origins) or '\'none\'')
+    return response
+
+
+def apply_cross_origin(request, response):
+    """预检不携带密钥，实际请求须在认证阶段通过该密钥的独立来源校验。"""
+    origin = request.headers.get('Origin')
+    patch_vary_headers(response, ('Origin',))
+    if not origin or not origin.startswith(('https://', 'http://')):
+        return response
+    if request.method == 'OPTIONS':
+        response['Access-Control-Allow-Methods'] = 'GET, POST, PUT, OPTIONS'
+        response['Access-Control-Allow-Headers'] = 'Authorization, Content-Type, Accept'
+    elif (
+        not isinstance(request.auth, ApplicationAuth)
+        or not request.auth.key
+        or not request.auth.key.allow_cross_domain
+    ):
+        return response
+    response['Access-Control-Allow-Origin'] = origin
+    return response
+
+
+@transaction.atomic
+def reserve_question(auth):
+    """按访客锁定每日提问额度，跨日首次访问时重置，避免并发超额。"""
+    if not isinstance(auth, ApplicationAuth) or not auth.public:
+        return None
+    today = timezone.localdate()
+    client, _ = ApplicationPublicAccessClient.objects.select_for_update().get_or_create(
+        pk=auth.participant.split(':')[1], application=auth.application
+    )
+    if client.access_day != today:
+        client.access_day = today
+        client.intraday_access_num = 0
+    if client.intraday_access_num >= auth.link.access_num:
+        raise Throttled(detail='今日提问次数已达上限')
+    client.intraday_access_num += 1
+    client.access_num += 1
+    client.save(update_fields=['access_day', 'intraday_access_num', 'access_num', 'updated_at'])
+    return client
+
+
+@transaction.atomic
+def refund_question(reservation):
+    """流中断或上游失败时仅退回本次额度，不扣减次日的计数。"""
+    if reservation is None:
+        return
+    client = ApplicationPublicAccessClient.objects.select_for_update().filter(pk=reservation.pk).first()
+    if client:
+        client.access_num = max(0, client.access_num - 1)
+        if client.access_day == reservation.access_day:
+            client.intraday_access_num = max(0, client.intraday_access_num - 1)
+        client.save(update_fields=['intraday_access_num', 'access_num', 'updated_at'])
 
 
 class ChatPermission(WorkspacePermission):
@@ -109,7 +195,11 @@ class ChatPermission(WorkspacePermission):
 
     def has_permission(self, request, view):
         """凭证的资源范围在加载目标应用时检查。"""
-        return isinstance(request.auth, ApplicationAuth) or super().has_permission(request, view)
+        return (
+            request.method == 'OPTIONS'
+            or isinstance(request.auth, ApplicationAuth)
+            or super().has_permission(request, view)
+        )
 
 
 def participant(request):

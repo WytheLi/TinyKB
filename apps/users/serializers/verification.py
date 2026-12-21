@@ -1,6 +1,8 @@
 """区分发送资格校验与找回密码时的验证码预校验。"""
 
+from django.conf import settings
 from rest_framework import serializers
+from rest_framework.exceptions import PermissionDenied
 
 from apps.users.models import User
 from apps.users.verification import PURPOSES
@@ -23,6 +25,8 @@ class SendEmailSerializer(VerificationInputSerializer):
 
     def validate(self, attrs):
         """仅注册允许未注册邮箱，找回密码要求邮箱已绑定。"""
+        if attrs['type'] == REGISTER and not settings.ALLOW_REGISTRATION:
+            raise PermissionDenied('自助注册已关闭，请联系管理员')
         exists = User.objects.filter(email__iexact=attrs['email']).exists()
         if attrs['type'] == REGISTER and exists:
             raise AppApiException(StatCode.EMAIL_IS_EXIST, '邮箱已经被注册，请勿重复注册')

@@ -97,7 +97,12 @@ class UserApiTests(APITestCase):
             with self.subTest(account=account):
                 self.login(username=account)
                 profile = self.assert_result(self.client.get('/api/user'))
-                self.assertEqual(profile, {'id': user.pk, 'username': self.username, 'email': self.email})
+                self.assertEqual(profile['id'], user.pk)
+                self.assertEqual(profile['username'], self.username)
+                self.assertEqual(profile['email'], self.email)
+                self.assertEqual(profile['role'], 'USER')
+                self.assertFalse(profile['must_change_password'])
+                self.assertNotIn('password', profile)
                 self.assertIs(self.post('logout'), True)
                 self.assert_result(self.client.get('/api/user'), status=401)
                 self.client.credentials()

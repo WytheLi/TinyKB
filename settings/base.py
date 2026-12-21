@@ -36,6 +36,8 @@ SECRET_KEY = env('SECRET_KEY', default='django-insecure-6d=ob&ga5!ijb!d*opl3ri9m
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = True
+TINYKB_VERSION = env('TINYKB_VERSION', default='0.1.0')
+ALLOW_REGISTRATION = env.bool('ALLOW_REGISTRATION', default=True)
 
 ALLOWED_HOSTS = []
 
@@ -120,6 +122,10 @@ MODEL_VERIFY_ON_SAVE = env.bool('MODEL_VERIFY_ON_SAVE', default=True)
 QIANFAN_CATALOG_API_KEY = env('QIANFAN_CATALOG_API_KEY', default='').strip()
 AZURE_OPENAI_CATALOG_ENDPOINT = env('AZURE_OPENAI_CATALOG_ENDPOINT', default='').strip()
 AZURE_OPENAI_CATALOG_API_KEY = env('AZURE_OPENAI_CATALOG_API_KEY', default='').strip()
+# 以供应商编码为键，只有服务端管理员能指定请求地址及目录查询凭据。
+MODEL_PROVIDER_ENDPOINTS = env.json('MODEL_PROVIDER_ENDPOINTS', default={})
+MODEL_CATALOG_API_KEYS = env.json('MODEL_CATALOG_API_KEYS', default={})
+MODEL_CATALOG_MODELS = env.json('MODEL_CATALOG_MODELS', default={})
 # 限制单次同步抓取数量，避免指向大型站点时耗尽工作进程。
 WEB_SYNC_MAX_PAGES = max(1, min(100, env.int('WEB_SYNC_MAX_PAGES', default=20)))
 

@@ -49,22 +49,25 @@ class RegisterSerializer(PasswordInputSerializer):
         """在同一事务内创建用户并绑定默认组，写入失败时保留验证码供重试。"""
         email = validated_data['email']
         username = validated_data['username']
+        with EmailVerification(email, REGISTER).verified(validated_data['code']):
+            return self.create_account(username, email, validated_data['password'])
+
+    @classmethod
+    def create_account(cls, username, email, password, **details):
+        """注册和管理员开户使用同一事务，调用方只传入校验后的字段。"""
         db = router.db_for_write(User)
         users = User.objects.db_manager(db)
-        with EmailVerification(email, REGISTER).verified(validated_data['code']):
-            self._check_unique(users, email, username)
-            try:
-                with transaction.atomic(using=db):
-                    group = Group.objects.using(db).get(name=self.DEFAULT_GROUP)
-                    # 只传入注册必需字段，禁止客户端指定后台权限和角色。
-                    user = users.create_user(username=username, email=email, password=validated_data['password'])
-                    user.groups.add(group)
-                    # 团队与账户一起提交，避免留下缺少所有者的资源。
-                    team_for(user)
-            except Group.DoesNotExist as exc:
-                raise AppApiException(503, '默认角色组未配置，请联系管理员', 503) from exc
-            except IntegrityError:
-                # 并发注册可能在首次查重后抢先写入。回滚后复查，其他约束错误交给中间件。
-                self._check_unique(users, email, username)
-                raise
-            return user
+        cls._check_unique(users, email, username)
+        try:
+            with transaction.atomic(using=db):
+                group = Group.objects.using(db).get(name=cls.DEFAULT_GROUP)
+                user = users.create_user(username=username, email=email, password=password, **details)
+                user.groups.add(group)
+                team_for(user)
+        except Group.DoesNotExist as exc:
+            raise AppApiException(503, '默认角色组未配置，请联系管理员', 503) from exc
+        except IntegrityError:
+            # 并发开户可能在首次查重后抢先写入，回滚后再检查唯一性。
+            cls._check_unique(users, email, username)
+            raise
+        return user

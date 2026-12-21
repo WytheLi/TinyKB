@@ -10,10 +10,9 @@ from core.exceptions import AppApiException
 from core.stat_code import StatCode
 
 
-class PasswordInputSerializer(serializers.Serializer):
-    """注册、找回和当前用户改密共用的校验规则。"""
+class PasswordPair(serializers.Serializer):
+    """所有设置密码的入口都需要二次确认。"""
 
-    code = serializers.RegexField(r'^[0-9]{6}$', write_only=True, label='六位验证码')
     password = serializers.CharField(min_length=6, max_length=30, trim_whitespace=False, write_only=True, label='密码')
     re_password = serializers.CharField(
         min_length=6, max_length=30, trim_whitespace=False, write_only=True, label='确认密码'
@@ -24,6 +23,12 @@ class PasswordInputSerializer(serializers.Serializer):
         if attrs['password'] != attrs['re_password']:
             raise AppApiException(StatCode.PASSWORD_NOT_EQ_RE_PASSWORD, '密码与确认密码不一致')
         return attrs
+
+
+class PasswordInputSerializer(PasswordPair):
+    """注册、找回和当前用户改密需要额外验证邮箱。"""
+
+    code = serializers.RegexField(r'^[0-9]{6}$', write_only=True, label='六位验证码')
 
 
 def _reset_password(email, data, *, user_id=None):
@@ -37,9 +42,10 @@ def _reset_password(email, data, *, user_id=None):
         except (User.DoesNotExist, User.MultipleObjectsReturned) as exc:
             raise AppApiException(StatCode.EMAIL_IS_NOT_EXIST, '无法确认该邮箱对应的账户') from exc
         user.set_password(data['password'])
+        user.must_change_password = False
         # 仅登录改密有已认证的操作人。局部保存需显式包含 auto_now 字段。
         user.updated_by_id = user_id
-        user.save(update_fields=['password', 'updated_at', 'updated_by'])
+        user.save(update_fields=['password', 'must_change_password', 'updated_at', 'updated_by'])
         return user
 
 
