@@ -1,5 +1,8 @@
 """工作流预览、发布、版本与可绑定资源。"""
 
+import json
+
+from django.core.serializers.json import DjangoJSONEncoder
 from django.db import transaction
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -22,6 +25,7 @@ from .flow.graph import Plan
 from .models import Application
 from .models import WorkFlowVersion
 from .serializers import ApplicationInput
+from .serializers import ApplicationSerializer
 from .serializers import TimestampFields
 from .services import save_application
 from .views import ManagementView
@@ -75,7 +79,7 @@ class VersionDetail(Version):
     class Meta(Version.Meta):
         """图内容只读，恢复时写入应用草稿。"""
 
-        fields = (*Version.Meta.fields, 'work_flow')
+        fields = (*Version.Meta.fields, 'work_flow', 'snapshot')
 
 
 class PreviewFlow(ManagementView):
@@ -87,52 +91,67 @@ class PreviewFlow(ManagementView):
         data = validated(Preview, request.data)
         pk = data.get('id') or data.get('application_id')
         owner = application_for(request, pk, 'MANAGE').user if pk else request.user
-        Plan(data['work_flow'], owner, request.user)
+        Plan(data['work_flow'], owner, request.user, application_id=pk)
         data.update(id=pk, multiple_rounds_dialogue=True, problem_optimization=False)
         return StandardResponse(data=open_chat(request, data=data))
 
 
 class Publish(ManagementView):
-    """发布通过校验的工作流版本。"""
+    """为简易应用和通过校验的工作流保存完整版本。"""
 
-    @extend_schema(tags=['应用编排'], summary='发布工作流', request=PublishInput, responses=StandardResponseSerializer)
+    @extend_schema(
+        tags=['应用编排'], summary='发布应用版本', request=PublishInput, responses=StandardResponseSerializer
+    )
     @transaction.atomic
     def put(self, request, application_id):
         """锁住应用后读取草稿，避免并发保存导致版本内容错位。"""
         data = validated(PublishInput, request.data)
         application_for(request, application_id, 'MANAGE')
         app = get_object_or_404(Application.objects.select_for_update(), pk=application_id)
-        if app.type != 'WORK_FLOW':
-            raise ValidationError('仅工作流应用支持版本发布')
         graph = data.get('work_flow', app.work_flow)
-        plan = Plan(graph, app.user, request.user)
-        base = plan.base.get('node_data') or {}
-        if not isinstance(base, dict):
-            raise ValidationError('基本信息格式错误')
-        names = (
-            'name',
-            'desc',
-            'prologue',
-            'stt_model_enable',
-            'tts_model_enable',
-            'tts_model_params_setting',
-            'tts_model_id',
-            'stt_model_id',
-            'tts_type',
-        )
-        payload = {key: base[key] for key in names if key in base}
-        if not payload.get('name'):
-            payload.pop('name', None)
-        for key in ('stt_model_id', 'tts_model_id'):
-            if payload.get(key) == '':
-                payload[key] = None
-        config = validated(ApplicationInput, payload, partial=True)
-        config['work_flow'] = graph
-        save_application(request.user, config, app)
+        if app.type == 'WORK_FLOW':
+            plan = Plan(graph, app.user, request.user, application_id=app.pk)
+            base = plan.base.get('node_data') or {}
+            if not isinstance(base, dict):
+                raise ValidationError('基本信息格式错误')
+            names = (
+                'name',
+                'desc',
+                'prologue',
+                'stt_model_enable',
+                'tts_model_enable',
+                'tts_model_params_setting',
+                'tts_model_id',
+                'stt_model_id',
+                'tts_type',
+                'tts_autoplay',
+                'stt_autosend',
+                'file_upload_enable',
+                'file_upload_setting',
+            )
+            payload = {key: base[key] for key in names if key in base}
+            if not payload.get('name'):
+                payload.pop('name', None)
+            for key in ('stt_model_id', 'tts_model_id'):
+                if payload.get(key) == '':
+                    payload[key] = None
+            config = validated(ApplicationInput, payload, partial=True)
+            config['work_flow'] = graph
+            app = save_application(request.user, config, app)
+        elif graph:
+            raise ValidationError('简易应用不能发布工作流画布')
+        # 简易应用沿用保存即生效，显式发布会留下可恢复的完整配置。
+        fields = ApplicationInput().fields
+        snapshot = {
+            key: value
+            for key, value in ApplicationSerializer(app).data.items()
+            if key in fields and key not in ('work_flow', 'folder_id')
+        }
         version = WorkFlowVersion.objects.create(
             application=app,
             name=data.get('name') or timezone.localtime().strftime('%Y-%m-%d %H:%M:%S'),
             work_flow=graph,
+            snapshot=json.loads(json.dumps(snapshot, cls=DjangoJSONEncoder)),
             created_by=request.user,
             publish_user_name=request.user.username,
         )
@@ -143,7 +162,7 @@ def versions(request, application_id):
     """只允许本应用管理员查询版本，避免跨应用取回私有脚本。"""
     app = application_for(request, application_id, 'MANAGE')
     query = validated(VersionQuery, request.query_params)
-    return app.versions.filter(name__icontains=query.get('name', '')).defer('work_flow')
+    return app.versions.filter(name__icontains=query.get('name', '')).defer('work_flow', 'snapshot')
 
 
 class Versions(ManagementView):

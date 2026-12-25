@@ -8,8 +8,19 @@ from drf_spectacular.views import SpectacularAPIView
 from drf_spectacular.views import SpectacularRedocView
 from drf_spectacular.views import SpectacularSwaggerView
 
+from apps.common.views import ApiNotFound
+from apps.dataset.operations import ReadFile
+from tinykb.workspace_urls import admin_api
+from tinykb.workspace_urls import workspace_api
+
 urlpatterns = [
+    # 兼容入口排在 Django 站点的兜底路由前，保留站点自身登录和管理功能。
+    path('admin/api/', include((admin_api, 'management'))),
+    path('admin/oss/file/<uuid:file_id>', ReadFile.as_view(schema=None)),
     path('admin/', admin.site.urls),
+    path('api/', include(workspace_api)),
+    path('chat/api/', include('apps.application.public_urls')),
+    re_path(r'^chat/api(?:/.*)?$', ApiNotFound.as_view()),
     # 文档页面共用 schema，保留原有下载地址和两条 Swagger UI 入口。
     path('schema/', SpectacularAPIView.as_view(), name='schema'),
     re_path(r'^doc\.(?P<format>json|yaml)$', SpectacularAPIView.as_view(), name='schema-json'),

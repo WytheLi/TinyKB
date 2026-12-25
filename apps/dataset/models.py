@@ -16,6 +16,31 @@ class Status(models.TextChoices):
     ERROR = '2', '导入失败'
     QUEUED = '3', '排队中'
     GENERATING = '4', '生成问题中'
+    CANCELLED = '5', '已取消'
+
+
+class State(models.TextChoices):
+    """独立记录三类任务的执行结果，保留 status 供旧客户端显示最近一次操作。"""
+
+    PENDING = '0', '排队中'
+    RUNNING = '1', '执行中'
+    SUCCESS = '2', '成功'
+    FAILED = '3', '失败'
+    CANCELLED = '5', '已取消'
+    IGNORED = 'n', '未执行'
+
+
+class TaskState(models.Model):
+    """文档和段落共用的状态，用于按失败、取消等条件选择重试范围。"""
+
+    index_state = models.CharField(max_length=1, choices=State.choices, default=State.SUCCESS)
+    generate_state = models.CharField(max_length=1, choices=State.choices, default=State.IGNORED)
+    sync_state = models.CharField(max_length=1, choices=State.choices, default=State.IGNORED)
+
+    class Meta:
+        """仅将字段合并到业务表。"""
+
+        abstract = True
 
 
 class Type(models.TextChoices):
@@ -41,6 +66,9 @@ class Dataset(BaseModel):
     embedding_mode = models.ForeignKey(
         'setting.Model', on_delete=models.PROTECT, null=True, blank=True, related_name='embedding_datasets'
     )
+    folder = models.ForeignKey('setting.Folder', null=True, blank=True, on_delete=models.SET_NULL)
+    file_size_limit = models.PositiveSmallIntegerField(default=100)
+    file_count_limit = models.PositiveSmallIntegerField(default=50)
     name = models.CharField(max_length=150)
     desc = models.CharField(max_length=256, blank=True, default='')
     type = models.CharField(max_length=1, choices=Type.choices, default=Type.BASE)
@@ -53,12 +81,23 @@ class Dataset(BaseModel):
         ordering = ('-created_at', 'id')
 
 
-class Document(BaseModel):
+class DocumentSource(BaseModel):
+    """保存导入时的私有原件，表格的多个工作表共享原件，不通过公共附件接口提供下载。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    file_name = models.CharField(max_length=256)
+    size = models.PositiveBigIntegerField()
+    content = models.BinaryField()
+
+
+class Document(BaseModel, TaskState):
     """保存文件或网页及其正文总字数。"""
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     dataset = models.ForeignKey(Dataset, on_delete=models.CASCADE, related_name='documents')
     name = models.CharField(max_length=150)
+    source_file = models.ForeignKey(DocumentSource, on_delete=models.PROTECT, null=True, related_name='documents')
+    task_id = models.UUIDField(null=True, editable=False)
     hit_handling_method = models.CharField(
         max_length=20, choices=HitHandlingMethod.choices, default=HitHandlingMethod.OPTIMIZATION
     )
@@ -91,7 +130,7 @@ class Source(BaseModel):
         abstract = True
 
 
-class Paragraph(Source):
+class Paragraph(Source, TaskState):
     """段落是检索结果和问答引用的单位。"""
 
     document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name='%(class)ss')
@@ -107,7 +146,8 @@ class Paragraph(Source):
         """按导入顺序展示文档分段。"""
 
         db_table = 'paragraph'
-        ordering = ('created_at', 'position', 'id')
+        ordering = ('position', 'created_at', 'id')
+        indexes = [models.Index(fields=['document', 'position'], name='paragraph_doc_position_idx')]
 
 
 class Problem(Source):
@@ -156,6 +196,9 @@ class File(BaseModel):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     file_name = models.CharField(max_length=256)
+    # 旧版上传没有来源，保留原有访问期限。新附件可按资源生命周期或时长清理。
+    source_type = models.CharField(max_length=32, blank=True, default='')
+    source_id = models.UUIDField(null=True, blank=True)
     content = models.BinaryField()
 
     class Meta:

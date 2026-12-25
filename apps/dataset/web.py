@@ -218,6 +218,7 @@ def store_pages(dataset, pages, user, *, complete=False):
 def create_web(data, user):
     """同步首批站点文档成功后才提交数据集。"""
     from .services import checked_model
+    from .services import dataset_options
 
     model = checked_model(user, data.get('embedding_mode_id'))
     meta = {'source_url': site_url(data.get('url')), 'selector': data.get('selector') or ''}
@@ -229,6 +230,7 @@ def create_web(data, user):
             desc=data.get('desc', ''),
             type=Type.WEB,
             embedding_mode=model,
+            **dataset_options(data, user),
             meta=meta,
             created_by=user,
             updated_by=user,
@@ -271,7 +273,7 @@ def import_urls(dataset, data, user):
         return store_pages(current, pages, user)
 
 
-def refresh_many(dataset, ids, user):
+def refresh_many(dataset, ids, user, *, task_id=None):
     """先完成所有网络请求，再检查文档归属和选择器并批量替换，避免部分刷新。"""
     from apps.embedding.services import reindex
 
@@ -297,6 +299,10 @@ def refresh_many(dataset, ids, user):
         current = selected(dataset.documents.all(), ids)
         if any(a.meta != b.meta or a.type != b.type for a, b in zip(documents, current, strict=True)):
             raise ValidationError('同步配置已变更，请重试')
+        if task_id:
+            active = {row.pk for row in current if str(row.task_id) == str(task_id)}
+            pages = {url: page for url, page in pages.items() if existing[url].pk in active}
+            current = [row for row in current if row.pk in active]
         if pages:
             create_documents(dataset, pages.values(), user, existing=existing)
         files = [item.pk for item in current if item.type == Type.BASE]

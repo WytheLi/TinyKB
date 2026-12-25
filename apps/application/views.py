@@ -37,6 +37,7 @@ from .authentication import ChatPermission
 from .authentication import application_for
 from .authentication import apply_cross_origin
 from .authentication import exchange_access_token
+from .flow.graph import InputVariable
 from .flow.graph import base_properties
 from .models import ApplicationAccessToken
 from .models import ApplicationApiKey
@@ -59,6 +60,7 @@ from .services import application_detail
 from .services import application_list
 from .services import available_datasets
 from .services import delete_application
+from .services import published_application
 from .services import save_application
 
 
@@ -267,7 +269,9 @@ class Exchange(PublicView):
         previous = request.headers.get('Authorization', '').rsplit(' ', 1)[-1]
         password = data.get('password') or (data.get('authentication_value') or {}).get('value', '')
         return StandardResponse(
-            data=exchange_access_token(data['access_token'], previous, password, request.META.get('REMOTE_ADDR', ''))
+            data=exchange_access_token(
+                data['access_token'], previous, password, request.META.get('REMOTE_ADDR', ''), captcha=data
+            )
         )
 
 
@@ -279,26 +283,32 @@ class Profile(InvocationView):
         """从凭证中取得应用标识，禁止客户端另行指定。"""
         if not isinstance(request.auth, ApplicationAuth):
             raise PermissionDenied('请使用应用访问凭证')
-        app = application_for(request, request.auth.application_id)
+        app = published_application(application_for(request, request.auth.application_id))
         show_source = request.auth.link.show_source if request.auth.public else True
         profile = dict(ProfileSerializer(app).data)
         if app.type == 'WORK_FLOW':
-            version = app.versions.only('work_flow').first()
-            if not version:
-                raise ValidationError('工作流尚未发布')
-            base = base_properties(version.work_flow)
-            profile['user_input_field_list'] = base.get('user_input_field_list') or []
+            base = base_properties(app.work_flow)
+            profile['user_input_field_list'] = validated(
+                InputVariable, base.get('user_input_field_list') or [], many=True
+            )
             for field in ('name', 'desc', 'prologue'):
                 if field in base.get('node_data', {}):
                     profile[field] = base['node_data'][field]
-        profile.update(show_source=show_source, show_history=not request.auth.public or request.auth.link.show_history)
+        profile.update(
+            show_source=show_source,
+            show_history=not request.auth.public or request.auth.link.show_history,
+            show_exec=not request.auth.public or request.auth.link.show_exec,
+            language=request.auth.link.language if request.auth.public else '',
+        )
         return StandardResponse(data=profile)
 
 
 class ModelFilter(serializers.Serializer):
     """编辑器可按节点限制可选模型类型。"""
 
-    model_type = serializers.ChoiceField(choices=['LLM', 'RERANKER', 'STT', 'TTS', 'EMBEDDING'], default='LLM')
+    model_type = serializers.ChoiceField(
+        choices=['LLM', 'IMAGE', 'TTI', 'RERANKER', 'STT', 'TTS', 'EMBEDDING'], default='LLM'
+    )
 
 
 def allowed_models(app, user):

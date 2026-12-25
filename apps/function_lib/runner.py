@@ -292,3 +292,23 @@ def run(code, fields, values):
         return interp.block(fn.body)[1]
     except (ArithmeticError, LookupError, TypeError, ValueError, RecursionError, requests.RequestException) as exc:
         raise ValidationError('函数运行失败，请检查参数、类型及表达式') from exc
+
+
+def run_tool(script, params):
+    """工作流执行前才解密启动参数，避免凭据进入节点配置和执行详情。"""
+    from apps.setting.providers import decrypt
+
+    values = decrypt(script.init_params) if script.init_params else {}
+    return run_with_init(script.code, script.input_field_list, params, script.init_field_list, values)
+
+
+def run_with_init(code, inputs, params, fields, values):
+    """启动参数由工具所有者提供，与本轮节点参数隔离。"""
+    declared = list(inputs)
+    args = {item['name']: params.get(item['name']) for item in inputs}
+    for field in fields:
+        name = field['field']
+        kind = 'float' if field['input_type'] == 'NumberInput' else 'string'
+        declared.append({'name': name, 'is_required': field['required'], 'type': kind})
+        args[name] = values.get(name)
+    return run(code, declared, args)

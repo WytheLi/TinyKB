@@ -7,6 +7,7 @@ from rest_framework import serializers
 
 from apps.embedding.models import SearchMode
 from apps.embedding.serializers import SearchInput
+from apps.setting.folders import FolderField
 from apps.setting.serializers import ModelMetaSerializer
 from core.serializers import SimilarityField
 
@@ -74,11 +75,32 @@ class ModelSettings(serializers.Serializer):
     system = serializers.CharField(max_length=102400, required=False, allow_blank=True)
     no_references_prompt = serializers.CharField(max_length=102400, required=False, allow_blank=True)
 
+    reasoning_content_enable = serializers.BooleanField(required=False)
+    reasoning_content_start = serializers.CharField(required=False, max_length=64)
+    reasoning_content_end = serializers.CharField(required=False, max_length=64)
+
+
+class UploadSettings(serializers.Serializer):
+    """校验单轮附件数量、单件体积和受支持的格式。"""
+
+    maxFiles = serializers.IntegerField(min_value=1, max_value=10, default=3)
+    fileLimit = serializers.IntegerField(min_value=1, max_value=50, default=50)
+    document = serializers.BooleanField(default=True)
+    image = serializers.BooleanField(default=False)
+    audio = serializers.BooleanField(default=False)
+    video = serializers.BooleanField(default=False)
+    other = serializers.BooleanField(default=False)
+    otherExtensions = serializers.ListField(
+        child=serializers.RegexField(r'^\.?[a-zA-Z0-9]{1,16}$'), default=list, max_length=50
+    )
+
 
 class SourceInput(serializers.Serializer):
     """临时会话与持久应用共用的数据源配置。"""
 
     model_id = serializers.UUIDField(required=False, allow_null=True)
+    file_upload_enable = serializers.BooleanField(required=False)
+    file_upload_setting = UploadSettings(required=False)
     dataset_id_list = serializers.ListField(child=serializers.UUIDField(), required=False, allow_null=True)
     multiple_rounds_dialogue = serializers.BooleanField(default=False)
     problem_optimization = serializers.BooleanField(default=False)
@@ -88,9 +110,22 @@ class SourceInput(serializers.Serializer):
     problem_optimization_prompt = serializers.CharField(max_length=102400, required=False, allow_blank=True)
     dialogue_number = serializers.IntegerField(min_value=0, max_value=100, required=False)
 
+    def to_internal_value(self, data):
+        """兼容工作区知识库字段，统一使用原检索参数和关联校验。"""
+        if isinstance(data, dict):
+            aliases = {'knowledge_setting': 'dataset_setting', 'knowledge_id_list': 'dataset_id_list'}
+            mapped = {key: data[alias] for alias, key in aliases.items() if alias in data and key not in data}
+            if mapped:
+                data = {**data, **mapped}
+        return super().to_internal_value(data)
+
     def validate(self, attrs):
         """局部更新只允许省略整项配置，避免写入缺少必要键的 JSON。"""
-        for field, serializer in [('dataset_setting', RetrievalSettings), ('model_setting', ModelSettings)]:
+        for field, serializer in [
+            ('dataset_setting', RetrievalSettings),
+            ('model_setting', ModelSettings),
+            ('file_upload_setting', UploadSettings),
+        ]:
             if self.partial and field in attrs:
                 config = serializer(data=attrs[field])
                 config.is_valid(raise_exception=True)
@@ -109,7 +144,8 @@ class ApplicationInput(SourceInput):
 
     name = serializers.CharField(max_length=128)
     desc = serializers.CharField(max_length=512, required=False, allow_blank=True, allow_null=True)
-    prologue = serializers.CharField(max_length=4096, required=False, allow_blank=True, allow_null=True)
+    folder_id = FolderField()
+    prologue = serializers.CharField(max_length=40960, required=False, allow_blank=True, allow_null=True)
     type = serializers.ChoiceField(choices=['SIMPLE', 'WORK_FLOW'], required=False)
     work_flow = serializers.DictField(required=False)
     icon = serializers.CharField(max_length=256, required=False, allow_blank=True)
@@ -117,6 +153,8 @@ class ApplicationInput(SourceInput):
     stt_model_id = serializers.UUIDField(required=False, allow_null=True)
     tts_model_enable = serializers.BooleanField(required=False)
     stt_model_enable = serializers.BooleanField(required=False)
+    tts_autoplay = serializers.BooleanField(required=False)
+    stt_autosend = serializers.BooleanField(required=False)
     tts_type = serializers.ChoiceField(choices=['BROWSER', 'TTS'], required=False)
     tts_model_params_setting = serializers.DictField(required=False)
     clean_time = serializers.IntegerField(min_value=0, max_value=36500, required=False)
@@ -128,6 +166,9 @@ class ApplicationInput(SourceInput):
 class ApplicationQuery(serializers.Serializer):
     """应用名称、描述均支持部分匹配。"""
 
+    folder_id = FolderField()
+    user_id = serializers.IntegerField(min_value=1, required=False)
+    create_user = serializers.IntegerField(min_value=1, required=False)
     name = serializers.CharField(max_length=128, required=False, allow_blank=True)
     desc = serializers.CharField(max_length=128, required=False, allow_blank=True)
     type = serializers.ChoiceField(choices=['SIMPLE', 'WORK_FLOW'], required=False)
@@ -200,6 +241,8 @@ class LinkInput(serializers.Serializer):
     white_list = serializers.ListField(child=OriginField(max_length=256), max_length=100, required=False)
     show_source = serializers.BooleanField(required=False)
     show_history = serializers.BooleanField(required=False)
+    show_exec = serializers.BooleanField(required=False)
+    language = serializers.RegexField(r'^[a-zA-Z]{2,3}([-_][a-zA-Z]{2,8})?$', required=False, allow_blank=True)
     authentication = serializers.BooleanField(required=False)
     password = serializers.CharField(
         min_length=4, max_length=128, required=False, write_only=True, trim_whitespace=False
@@ -209,12 +252,21 @@ class LinkInput(serializers.Serializer):
     )
 
 
-class ExchangeInput(serializers.Serializer):
-    """用户分享链接中的访问码。"""
+class LinkQuery(serializers.Serializer):
+    """公开访问的链接标识。"""
 
     access_token = serializers.CharField(max_length=128)
-    password = serializers.CharField(max_length=128, required=False, allow_blank=True, trim_whitespace=False)
+
+
+class ExchangeInput(LinkQuery):
+    """口令与验证码仅通过请求体发送。"""
+
+    password = serializers.CharField(
+        max_length=128, required=False, allow_blank=True, trim_whitespace=False, write_only=True
+    )
     authentication_value = AccessPassword(required=False, allow_null=True, write_only=True)
+    captcha = serializers.CharField(required=False, write_only=True, max_length=8)
+    captcha_id = serializers.UUIDField(required=False, write_only=True)
 
 
 class LogQuery(serializers.Serializer):
@@ -250,6 +302,12 @@ class StatisticsQuery(serializers.Serializer):
         return attrs
 
 
+class FileReference(serializers.Serializer):
+    """聊天输入仅采信服务端签发的附件编号。"""
+
+    id = serializers.UUIDField()
+
+
 class MessageInput(serializers.Serializer):
     """每轮会话只接受本次提出的问题。"""
 
@@ -257,6 +315,15 @@ class MessageInput(serializers.Serializer):
     form_data = serializers.DictField(required=False, default=dict)
     stream = serializers.BooleanField(default=True)
     re_chat = serializers.BooleanField(required=False)
+    chat_record_id = serializers.UUIDField(required=False, allow_null=True)
+    node_id = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True)
+    runtime_node_id = serializers.CharField(max_length=128, required=False, allow_blank=True, allow_null=True)
+    node_data = serializers.DictField(required=False, allow_null=True)
+    image_list = FileReference(many=True, max_length=10, required=False)
+    document_list = FileReference(many=True, max_length=10, required=False)
+    audio_list = FileReference(many=True, max_length=10, required=False)
+    video_list = FileReference(many=True, max_length=10, required=False)
+    other_list = FileReference(many=True, max_length=10, required=False)
 
 
 class VoteInput(serializers.Serializer):
@@ -305,6 +372,10 @@ class ProfileSerializer(serializers.ModelSerializer):
             'tts_model_enable',
             'stt_model_enable',
             'tts_type',
+            'tts_autoplay',
+            'stt_autosend',
+            'file_upload_enable',
+            'file_upload_setting',
         )
 
 
@@ -317,6 +388,14 @@ class ApplicationSerializer(ProfileSerializer, TimestampFields):
     tts_model_id = serializers.UUIDField(read_only=True, allow_null=True)
     stt_model_id = serializers.UUIDField(read_only=True, allow_null=True)
     is_publish = serializers.SerializerMethodField()
+    folder_id = serializers.UUIDField(read_only=True, allow_null=True)
+
+    def to_representation(self, instance):
+        """知识库别名直接复用已经过授权过滤和预取的结果。"""
+        result = super().to_representation(instance)
+        result['knowledge_id_list'] = result['dataset_id_list']
+        result['knowledge_setting'] = result['dataset_setting']
+        return result
 
     def get_is_publish(self, obj) -> bool:
         """简易应用保存即可用，工作流以有无已发布版本为准。"""
@@ -333,6 +412,7 @@ class ApplicationSerializer(ProfileSerializer, TimestampFields):
             'user',
             'model',
             'dataset_id_list',
+            'folder_id',
             'model_setting',
             'dataset_setting',
             'problem_optimization',
@@ -402,6 +482,8 @@ class LinkSerializer(serializers.ModelSerializer):
             'white_active',
             'show_source',
             'show_history',
+            'show_exec',
+            'language',
             'authentication',
         )
 
@@ -432,6 +514,16 @@ class ChatSerializer(TimestampFields, serializers.ModelSerializer):
         )
 
 
+def public_execution(details):
+    """公开执行详情只含节点标签、耗时与用量，绝不公开脚本参数、模型提示或来源内容。"""
+    fields = ('type', 'name', 'step_name', 'run_time', 'message_tokens', 'answer_tokens')
+    return {
+        key: {name: step[name] for name in fields if name in step}
+        for key, step in details.items()
+        if isinstance(step, dict)
+    }
+
+
 class RecordSerializer(TimestampFields, serializers.ModelSerializer):
     """按轮次输出问答、来源、投票及标注信息。"""
 
@@ -442,8 +534,14 @@ class RecordSerializer(TimestampFields, serializers.ModelSerializer):
     paragraph_list = serializers.ListField(source='details.search_step.paragraph_list', default=list)
     padding_problem_text = serializers.CharField(source='details.problem_padding.padding_problem_text', default=None)
     dataset_list = serializers.SerializerMethodField()
-    execution_details = serializers.DictField(source='details', read_only=True)
+    execution_details = serializers.SerializerMethodField()
     form_data = serializers.SerializerMethodField()
+
+    def get_execution_details(self, obj) -> dict:
+        """访问者仅查看公开的步骤元数据。"""
+        if getattr(self.context.get('auth'), 'public', False):
+            return public_execution(obj.details)
+        return obj.details
 
     def get_form_data(self, obj) -> dict:
         """从原始会话的开始节点还原表单，避免按后来发布的版本解释旧参数。"""
@@ -457,7 +555,9 @@ class RecordSerializer(TimestampFields, serializers.ModelSerializer):
         fields = super().get_fields()
         auth = self.context.get('auth')
         if getattr(auth, 'public', False):
-            for key in ['execution_details', 'padding_problem_text', 'improve_paragraph_id_list']:
+            if not auth.link.show_exec:
+                fields.pop('execution_details', None)
+            for key in ['padding_problem_text', 'improve_paragraph_id_list']:
                 fields.pop(key, None)
             if not auth.link.show_source:
                 for key in [
@@ -506,6 +606,9 @@ class RecordSerializer(TimestampFields, serializers.ModelSerializer):
             'paragraph_list',
             'problem_text',
             'answer_text',
+            'attachments',
+            'pending_form',
+            'reasoning_content',
             'improve_paragraph_id_list',
             'form_data',
             'execution_details',

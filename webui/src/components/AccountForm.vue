@@ -20,9 +20,23 @@ const sending = ref(false)
 const submitting = ref(false)
 // 注册开关由服务端决定，在配置返回前隐藏入口。
 const registration = ref(false)
+const challenge = ref<{captcha: string; captcha_id: string}>()
+const captchaRequired = ref(false)
+let captchaRevision = 0
+/** 刷新或重试时废弃旧验证码，防止慢响应覆盖新图片。 */
+async function reloadCaptcha() {
+  const revision = ++captchaRevision
+  challenge.value = undefined
+  fields.captcha = ''
+  try {
+    const next = await api.captcha()
+    if (revision === captchaRevision) challenge.value = next
+  } catch (error) { reportAccountError(error) }
+}
 const fields = reactive({
   username: '',
   password: '',
+  captcha: '',
   re_password: '',
   email: mode === 'current' ? session.user?.email ?? '' : '',
   code: ''
@@ -56,6 +70,7 @@ const rules: Record<string, Rule[]> = {
     { required: true, message: '请输入邮箱', trigger: 'blur' },
     { type: 'email', message: '请输入有效的邮箱地址', trigger: 'blur' }
   ],
+  captcha: [{ required: true, whitespace: true, message: '请输入图形验证码' }],
   code: [
     { required: true, message: '请输入验证码', trigger: 'blur' },
     { pattern: /^\d{6}$/, message: '请输入 6 位数字验证码', trigger: 'blur' }
@@ -71,6 +86,8 @@ onMounted(() => {
   if (mode === 'login' || mode === 'register') {
     void api.systemProfile().then(profile => {
       registration.value = profile.allow_registration
+      captchaRequired.value = mode === 'login' && !!profile.login_captcha
+      if (captchaRequired.value) void reloadCaptcha()
       if (!registration.value && mode === 'register') void router.replace('/login')
     }).catch(() => { /* 配置请求失败时由注册接口判断是否允许开户。 */ })
   }
@@ -119,7 +136,8 @@ async function submit() {
   try {
     switch (mode) {
       case 'login':
-        await session.login({ username, password })
+        if (captchaRequired.value && !challenge.value) return message.warning('请先刷新图形验证码')
+        await session.login({ username, password, ...(challenge.value && { captcha_id: challenge.value.captcha_id, captcha: fields.captcha }) })
         await router.push({ name: 'home' })
         return
       case 'register':
@@ -145,6 +163,7 @@ async function submit() {
     }
     await router.push({ name: 'login' })
   } catch (error) {
+    if (captchaRequired.value) void reloadCaptcha()
     if (reportAccountError(error)) await router.replace({ name: 'login' })
   } finally {
     submitting.value = false
@@ -174,6 +193,15 @@ async function submit() {
       >
         <template #prefix><LockOutlined /></template>
       </InputPassword>
+    </FormItem>
+    <FormItem v-if="captchaRequired" name="captcha" label="图形验证码">
+      <div style="display:flex;gap:10px;align-items:center">
+        <Input v-model:value.trim="fields.captcha" size="large" :maxlength="8" placeholder="输入图中字符" autocomplete="off" />
+        <button type="button" aria-label="刷新图形验证码" style="border:0;background:none;padding:0;cursor:pointer" @click="reloadCaptcha">
+          <img v-if="challenge" :src="challenge.captcha" alt="图形验证码" width="132" height="42" />
+          <span v-else style="white-space:nowrap">重新加载</span>
+        </button>
+      </div>
     </FormItem>
     <FormItem v-if="mode !== 'login' && mode !== 'forgot_password'" name="re_password" label="确认密码">
       <InputPassword v-model:value="fields.re_password" size="large" autocomplete="new-password" placeholder="请再次输入密码">

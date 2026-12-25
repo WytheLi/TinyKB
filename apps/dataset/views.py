@@ -1,6 +1,8 @@
 """数据集及下属资源的管理接口。"""
 
+from django.db import transaction
 from django.db.models import Count
+from django.db.models import F
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
@@ -19,15 +21,16 @@ from core.serializers import validated
 from core.swagger_schema import ACTION_RESPONSES
 from core.swagger_schema import PAGE_PARAMETERS
 
+from . import archives
 from . import batch
 from . import processing
 from . import serializers as inputs
 from . import services
+from . import sheets
 from . import tasks
 from . import web
 from .images import save_image
 from .models import Dataset
-from .models import Document
 from .models import Image
 from .models import Paragraph
 from .models import Type
@@ -43,17 +46,18 @@ DOCUMENT_FILTERS = [inputs.DocumentQuery]
 PARAGRAPH_FILTERS = [inputs.ParagraphQuery]
 
 
-def get_dataset(request, dataset_id):
+def get_dataset(request, dataset_id, permission=None):
     """读请求需要使用权限，写请求需要管理权限。"""
     dataset = get_object_or_404(Dataset, pk=dataset_id)
-    permission = 'USE' if request.method in ('GET', 'HEAD') else 'MANAGE'
+    permission = permission or ('USE' if request.method in ('GET', 'HEAD') else 'MANAGE')
     return require_access(dataset, request.user, 'DATASET', permission)
 
 
 def get_document(request, dataset_id, document_id):
     """每层路径均验证外键，拒绝跨知识库操作。"""
     dataset = get_dataset(request, dataset_id)
-    return get_object_or_404(Document, pk=document_id, dataset=dataset)
+    rows = dataset.documents.annotate(source_file_name=F('source_file__file_name'))
+    return get_object_or_404(rows, pk=document_id)
 
 
 def get_paragraph(request, dataset_id, document_id, paragraph_id):
@@ -65,6 +69,18 @@ def get_paragraph(request, dataset_id, document_id, paragraph_id):
 def filtered(request, queryset, serializer):
     """文本使用部分匹配，枚举和布尔值精确匹配，False 也应生效。"""
     filters = validated(serializer, request.query_params)
+    if 'folder_id' in filters:
+        queryset = queryset.filter(folder_id=filters.pop('folder_id'))
+    if 'create_user' in filters:
+        queryset = queryset.filter(user_id=filters.pop('create_user'))
+    if serializer is inputs.DocumentQuery:
+        order = filters.pop('order_by', None) or '-create_time'
+        queryset = queryset.order_by(
+            order.replace('create_time', 'created_at').replace('update_time', 'updated_at'), 'id'
+        )
+        task = filters.pop('task_type', None)
+        if task and filters.get('status'):
+            queryset = queryset.filter(**{processing.TASK_FIELDS[task]: filters.pop('status')})
     exact = {'hit_handling_method', 'is_active', 'status'}
     return queryset.filter(
         **{
@@ -77,15 +93,17 @@ def filtered(request, queryset, serializer):
 
 def datasets(request):
     """查询本人和团队共享的知识库及聚合指标。"""
-    queryset = visible(services.annotated_datasets(), request.user, 'DATASET')
+    queryset = visible(services.annotated_datasets(user=request.user), request.user, 'DATASET')
     return filtered(request, queryset, inputs.DatasetQuery).order_by('-created_at', 'id')
 
 
 def documents(request, dataset_id):
     """按文档名称筛选并一次统计所有段落数量。"""
     dataset = get_dataset(request, dataset_id)
-    queryset = dataset.documents.annotate(paragraph_count=Count('paragraphs'))
-    return filtered(request, queryset, inputs.DocumentQuery).order_by('-created_at', 'id')
+    queryset = dataset.documents.annotate(
+        paragraph_count=Count('paragraphs'), source_file_name=F('source_file__file_name')
+    )
+    return filtered(request, queryset, inputs.DocumentQuery)
 
 
 def paragraphs(request, dataset_id, document_id):
@@ -200,9 +218,16 @@ class DatasetHitTest(WorkspaceView):
     )
     def get(self, request, dataset_id):
         """使用与对话相同的检索函数，不产生会话和反馈。"""
-        dataset = get_dataset(request, dataset_id)
+        dataset = get_dataset(request, dataset_id, 'USE')
         data = validated(inputs.DatasetHitInput, request.query_params)
         return StandardResponse(data=search([dataset.pk], **data))
+
+    @extend_schema(
+        tags=['知识库'], summary='检索知识库', parameters=[inputs.DatasetHitInput], request=None, responses=LIST
+    )
+    def put(self, request, dataset_id):
+        """命中测试兼容工作区 PUT 请求，参数仍从查询串读取。"""
+        return self.get(request, dataset_id)
 
 
 class WebJob(WorkspaceView):
@@ -257,8 +282,10 @@ class SplitPatterns(WorkspaceView):
     """列出可选的分段正则表达式。"""
 
     @extend_schema(tags=['知识库'], operation_id='dataset_split_patterns_get', summary='分段规则', responses=LIST)
-    def get(self, request):
+    def get(self, request, dataset_id=None):
         """显示名称与实际正则一一对应。"""
+        if dataset_id:
+            get_dataset(request, dataset_id)
         return StandardResponse(data=PATTERNS)
 
 
@@ -274,11 +301,30 @@ class SplitDocuments(WorkspaceView):
         request=inputs.SplitInput,
         responses=LIST,
     )
-    def post(self, request):
-        """重复的 file 和 patterns 保持客户端提交顺序。"""
-        data = validated(inputs.SplitInput, request.data)
+    @transaction.atomic
+    def post(self, request, dataset_id=None):
+        """上传原件和预览插图同事务保存，工作表和 ZIP 可展开为多篇文档。"""
+        dataset = get_dataset(request, dataset_id) if dataset_id else None
+        data = validated(inputs.SplitInput, request.data, context={'dataset': dataset})
         files = data.pop('file')
-        return StandardResponse(data=[split_file(upload, user=request.user, **data) for upload in files])
+
+        def parse(file):
+            """表格按行分段，其余格式共用现有分段规则。"""
+            if file.name.lower().endswith(archives.SHEETS):
+                return [
+                    {'name': row['name'], 'content': row['paragraphs']}
+                    for row in sheets.parse_sheets([file], request.user, qa=False)
+                ]
+            return [split_file(file, user=request.user, **data)]
+
+        result = []
+        for upload in files:
+            items = archives.unpack(upload, request.user, parse)
+            source = archives.store_source(upload, request.user)
+            for item in items:
+                item['source_file_id'] = source
+            result.extend(items)
+        return StandardResponse(data=result)
 
 
 class Documents(WorkspaceView):
@@ -293,7 +339,8 @@ class Documents(WorkspaceView):
     )
     def get(self, request, dataset_id):
         """文档按导入时间倒序。"""
-        return StandardResponse(data=[services.document_data(item) for item in documents(request, dataset_id)])
+        records = [services.document_data(item) for item in documents(request, dataset_id)]
+        return StandardResponse(data=services.document_progress(records))
 
     @extend_schema(
         tags=['知识库'],
@@ -323,7 +370,9 @@ class DocumentPage(WorkspaceView):
     def get(self, request, dataset_id, current_page, page_size):
         """分页与列表共享筛选逻辑。"""
         queryset = documents(request, dataset_id)
-        return StandardResponse(data=page(queryset, current_page, page_size, services.document_data))
+        result = page(queryset, current_page, page_size, services.document_data)
+        services.document_progress(result['records'])
+        return StandardResponse(data=result)
 
 
 class BatchDocuments(WorkspaceView):
@@ -442,7 +491,12 @@ class DocumentDetail(WorkspaceView):
     @extend_schema(tags=['知识库'], operation_id='dataset_document_detail_get', summary='文档详情', responses=DETAIL)
     def get(self, request, dataset_id, document_id):
         """返回当前数据集下的文档信息。"""
-        return StandardResponse(data=services.document_data(get_document(request, dataset_id, document_id)))
+        item = services.document_data(get_document(request, dataset_id, document_id))
+        item['can_manage'] = (
+            visible(Dataset.objects.all(), request.user, 'DATASET', 'MANAGE').filter(pk=dataset_id).exists()
+        )
+        services.document_progress([item])
+        return StandardResponse(data=item)
 
     @extend_schema(
         tags=['知识库'],
@@ -478,23 +532,24 @@ class DocumentRefresh(WorkspaceView):
         operation_id='dataset_document_refresh_put',
         summary='刷新文档',
         parameters=[inputs.RefreshOptions],
-        request=None,
+        request=inputs.TaskSelection,
         responses=ACTION_RESPONSES,
     )
     def put(self, request, dataset_id, document_id):
         """网页默认重新下载；普通文件和仅重建模式都保留现有正文及人工标注。"""
         document = get_document(request, dataset_id, document_id)
         options = validated(inputs.RefreshOptions, request.query_params)
-        if options['async']:
-            if options['reindex_only']:
-                data = {'document_id_list': [str(document.pk)]}
+        data = validated(inputs.TaskSelection, request.data)
+        if data or options['reindex_only'] or (options['async'] and document.type == Type.BASE):
+            data['document_id_list'] = [str(document.pk)]
+            if options['async']:
                 return StandardResponse(data=tasks.enqueue(request.user, 'reindex', data, dataset_id))
+            return StandardResponse(data=processing.run(document.dataset, 'reindex', data, request.user))
+        if options['async']:
             return StandardResponse(
                 data=tasks.enqueue(request.user, 'refresh', {'id_list': [str(document.pk)]}, dataset_id)
             )
-        refresh = (
-            web.refresh_web if document.type == Type.WEB and not options['reindex_only'] else services.refresh_document
-        )
+        refresh = web.refresh_web if document.type == Type.WEB else services.refresh_document
         return StandardResponse(data=refresh(document, request.user))
 
 
@@ -661,7 +716,8 @@ class QuestionLibrary(WorkspaceView):
     def post(self, request, dataset_id):
         """问题可批量创建，暂不关联任何文档与段落。"""
         dataset = get_dataset(request, dataset_id)
-        items = validated(inputs.ProblemInput, request.data, many=True, allow_empty=False, max_length=500)
+        payload = request.data.get('problem_list') if isinstance(request.data, dict) else request.data
+        items = validated(inputs.ProblemInput, payload, many=True, allow_empty=False, max_length=500)
         created = batch.create_questions(dataset, items, request.user)
         return StandardResponse(data=[services.problem_data(item) for item in created])
 
@@ -699,7 +755,8 @@ class BatchQuestions(WorkspaceView):
     def delete(self, request, dataset_id):
         """同时清理问题关联和对应向量。"""
         dataset = get_dataset(request, dataset_id)
-        batch.delete_rows(dataset.problems.all(), validated(inputs.BatchInput, request.data)['id_list'])
+        payload = request.data.get('problem_id_list', request.data) if isinstance(request.data, dict) else request.data
+        batch.delete_rows(dataset.problems.all(), validated(inputs.BatchInput, payload)['id_list'])
         return StandardResponse(data=True)
 
 

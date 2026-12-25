@@ -2,8 +2,10 @@
 import { computed, onMounted, ref } from 'vue'
 import { Button, Cascader, Checkbox, Form, FormItem, Input, InputNumber, RadioButton, RadioGroup, Select, Switch, Textarea } from 'ant-design-vue'
 import { api } from '@/api/workspace'
-import { modelChoices, type ModelChoice, type Resource } from '@/api/application'
-import { ancestors, branch, comparisons, globals, kinds, terminal, type CanvasNode, type Graph, type LibraryFunction, type RefPath } from './workflow'
+import { modelChoices, type ModelChoice, type ModelKind, type Resource } from '@/api/application'
+import { ancestors, branch, comparisons, globals, kinds, stepFields, terminal, type CanvasNode, type Graph, type LibraryFunction, type RefPath } from './workflow'
+import FileOptions from './FileOptions.vue'
+import McpOptions from './McpOptions.vue'
 import ModelParameters from './ModelParameters.vue'
 import SpeechOptions from './SpeechOptions.vue'
 import WorkflowFields from './WorkflowFields.vue'
@@ -15,7 +17,22 @@ const info = computed(() => props.node.data!.props)
 const data = computed(() => info.value.node_data)
 const models = ref<ModelChoice[]>([])
 const datasets = ref<Resource[]>([])
+const applications = ref<Resource[]>([])
 const library = ref<LibraryFunction[]>([])
+const modelTypes: Record<string, ModelKind> = {
+  'ai-chat-node': 'LLM', 'question-node': 'LLM', 'reranker-node': 'RERANKER',
+  'image-understand-node': 'IMAGE', 'image-generate-node': 'TTI',
+  'speech-to-text-node': 'STT', 'text-to-speech-node': 'TTS'
+}
+const modelPrompt = computed(() => ['LLM', 'IMAGE', 'TTI'].includes(modelTypes[kind.value]))
+const attachmentPaths = [
+  { key: 'document_list', label: '文档' }, { key: 'image_list', label: '图片' }, { key: 'audio_list', label: '录音' }
+] as const
+const writable = computed(() => {
+  const base = props.graph.nodes.find(n => n.id === 'base-node')!.data!.props
+  const inputs = [...base.user_input_field_list || [], ...base.api_input_field_list || [], ...base.input_field_list || []]
+  return [{ label: '全局变量', value: 'global', children: inputs.map(i => ({ value: i.field, label: i.label || i.field })) }]
+})
 const loading = ref(false)
 const names = Object.entries(comparisons).map(([value, label]) => ({ value, label }))
 const modes = [{ label: '向量检索', value: 'embedding' }, { label: '全文检索', value: 'keywords' }, { label: '混合检索', value: 'blend' }]
@@ -26,7 +43,7 @@ const variables = computed(() => {
   return [
     { label: '全局变量', value: 'global', children: globals(base) },
     ...props.graph.nodes.filter(n => ids.has(n.id)).map(n => ({
-      label: n.data!.props.stepName, value: n.id, children: n.data!.props.config.fields || []
+      label: n.data!.props.stepName, value: n.id, children: stepFields(n.data!)
     }))
   ]
 })
@@ -41,9 +58,8 @@ async function load() {
   try {
     if (kind.value === 'search-dataset-node') datasets.value = await api<Resource[]>(path + '/list_dataset')
     else if (kind.value === 'function-lib-node') library.value = await api<LibraryFunction[]>(path + '/function_lib')
-    else if (['ai-chat-node', 'question-node', 'reranker-node'].includes(kind.value)) {
-      models.value = await modelChoices(props.appId, kind.value === 'reranker-node' ? 'RERANKER' : 'LLM')
-    }
+    else if (kind.value === 'application-node') applications.value = (await api<Resource[]>('/application')).filter(a => a.id !== props.appId)
+    else if (modelTypes[kind.value]) models.value = await modelChoices(props.appId, modelTypes[kind.value])
   } catch { /* 资源加载错误已提示，保留原节点 */ }
   finally { loading.value = false }
 }
@@ -87,6 +103,7 @@ function removeBranch(index: number) {
 /** 按源应用的变量表示法追加引用，模板交给后端处理。 */
 function insert(value: string) {
   if (kind.value === 'reply-node') data.value.content = (data.value.content || '') + value
+  else if (kind.value === 'form-node') data.value.form_content_format = (data.value.form_content_format || '') + value
   else data.value.prompt = (data.value.prompt || '') + value
 }
 </script>
@@ -95,6 +112,11 @@ function insert(value: string) {
   <Form layout="vertical" :model="data" class="node-editor" @focusin="emit('snapshot')">
     <FormItem label="节点名称">
       <Input v-model:value="info.stepName" :disabled="['base-node','start-node'].includes(kind)" :maxlength="64" />
+    </FormItem>
+    <FormItem v-if="graph.edges.filter(e => e.target === node.id).length > 1" label="多路输入执行条件">
+      <RadioGroup v-model:value="info.condition" size="small">
+        <RadioButton value="OR">任一前置节点执行</RadioButton><RadioButton value="AND">全部前置节点执行</RadioButton>
+      </RadioGroup>
     </FormItem>
     <template v-if="kind === 'base-node'">
       <FormItem label="应用名称" required><Input v-model:value="data.name" :maxlength="64" /></FormItem>
@@ -106,13 +128,17 @@ function insert(value: string) {
       <FormItem v-if="info.api_input_field_list" label="API 输入">
         <WorkflowFields v-model="info.api_input_field_list" api />
       </FormItem>
+      <FormItem v-if="info.input_field_list" label="自定义全局变量">
+        <WorkflowFields v-model="info.input_field_list" variable />
+      </FormItem>
+      <FileOptions :config="data" />
       <SpeechOptions :settings="data" :app-id="appId" />
     </template>
     <template v-if="kind === 'start-node'">
       <p>开始节点接收用户问题。可在基本信息中增加用户和 API 输入参数。</p>
       <p v-for="option in variableOptions" :key="option.value">{{ option.label }} <code>{{ option.value }}</code></p>
     </template>
-    <template v-if="kind === 'ai-chat-node' || kind === 'question-node'">
+    <template v-if="modelPrompt">
       <FormItem label="AI 模型" required>
         <div class="wk-toolbar">
           <Select style="flex:1" :value="data.model_id || undefined" :options="models" :loading="loading"
@@ -121,8 +147,80 @@ function insert(value: string) {
         </div>
       </FormItem>
       <FormItem label="历史聊天记录"><InputNumber v-model:value="data.dialogue_number" :min="0" :max="100" :precision="0" /></FormItem>
-      <FormItem label="系统角色"><Textarea v-model:value="data.system" :rows="3" /></FormItem>
+      <FormItem v-if="data.dialogue_number" label="历史记录来源">
+        <RadioGroup v-model:value="data.dialogue_type"><RadioButton value="WORKFLOW">完整会话</RadioButton><RadioButton value="NODE">当前节点</RadioButton></RadioGroup>
+      </FormItem>
+      <FormItem v-if="kind !== 'image-generate-node'" label="系统角色"><Textarea v-model:value="data.system" :rows="3" /></FormItem>
+      <FormItem v-if="kind === 'image-understand-node'" label="图片" required><Cascader v-model:value="data.image_list" :options="variables" /></FormItem>
       <FormItem label="提示词" required><Textarea v-model:value="data.prompt" placeholder="请输入提示词" :rows="6" /></FormItem>
+      <FormItem v-if="kind === 'image-generate-node'" label="反向提示词"><Textarea v-model:value="data.negative_prompt" :rows="3" /></FormItem>
+    </template>
+    <template v-if="data.model_setting && kind === 'ai-chat-node'">
+      <FormItem label="显示推理内容"><Switch v-model:checked="data.model_setting.reasoning_content_enable" /></FormItem>
+      <div v-if="data.model_setting.reasoning_content_enable" class="wk-toolbar">
+        <FormItem label="推理开始标记"><Input v-model:value="data.model_setting.reasoning_content_start" /></FormItem>
+        <FormItem label="推理结束标记"><Input v-model:value="data.model_setting.reasoning_content_end" /></FormItem>
+      </div>
+    </template>
+    <FormItem v-if="kind === 'ai-chat-node'" label="允许模型调用 MCP 工具"><Switch v-model:checked="data.mcp_enable" /></FormItem>
+    <McpOptions v-if="kind === 'mcp-node' || data.mcp_enable" :app-id="appId" :config="data" :direct="kind === 'mcp-node'" />
+    <FormItem v-if="kind === 'document-extract-node'" label="文档" required>
+      <Cascader v-model:value="data.document_list" :options="variables" />
+    </FormItem>
+    <template v-if="kind === 'speech-to-text-node'">
+      <FormItem label="语音识别模型" required><Select :value="data.stt_model_id || undefined" :options="models" :loading="loading"
+        @change="data.stt_model_id = String($event)" /></FormItem>
+      <FormItem label="录音" required><Cascader v-model:value="data.audio_list" :options="variables" /></FormItem>
+    </template>
+    <template v-if="kind === 'text-to-speech-node'">
+      <FormItem label="语音合成模型" required>
+        <div class="wk-toolbar">
+          <Select style="flex:1" :value="data.tts_model_id || undefined" :options="models" :loading="loading"
+            @change="data.tts_model_id = String($event); data.model_params_setting = {}" />
+          <ModelParameters v-model="data.model_params_setting" :app-id="appId" :model-id="data.tts_model_id" speech />
+        </div>
+      </FormItem>
+      <FormItem label="合成文本" required><Cascader v-model:value="data.content_list" :options="variables" /></FormItem>
+    </template>
+    <template v-if="kind === 'application-node'">
+      <FormItem label="选择子应用" required>
+        <Select v-model:value="data.application_id" :loading="loading" show-search option-filter-prop="label"
+          :options="applications.map(a => ({label:a.name, value:a.id}))" />
+      </FormItem>
+      <FormItem label="问题" required><Cascader v-model:value="data.question_reference_address" :options="variables" /></FormItem>
+      <FormItem v-for="field in attachmentPaths" :key="field.key" :label="field.label">
+        <Cascader v-model:value="data[field.key]" :options="variables" allow-clear />
+      </FormItem>
+      <FormItem label="输入参数">
+        <div v-for="(binding, i) in data.user_input_field_list" :key="i" class="block">
+          <Input v-model:value="binding.field" placeholder="子应用变量名" />
+          <Cascader v-model:value="binding.value" :options="variables" placeholder="选择上游变量" />
+          <Button danger type="text" @click="data.user_input_field_list?.splice(i, 1)">删除参数</Button>
+        </div>
+        <Button block type="dashed" @click="data.user_input_field_list?.push({ field:'', value:[] })">绑定子应用输入</Button>
+      </FormItem>
+    </template>
+    <template v-if="kind === 'form-node'">
+      <FormItem label="填写提示" required><Textarea v-model:value="data.form_content_format" :rows="3" /></FormItem>
+      <FormItem v-if="data.form_field_list" label="表单字段" required><WorkflowFields v-model="data.form_field_list" /></FormItem>
+    </template>
+    <template v-if="kind === 'variable-assign-node'">
+      <p v-if="!writable[0].children.length" class="wk-muted">请先在基本信息中添加自定义全局变量或输入参数。</p>
+      <div v-for="(item, i) in data.variable_list" :key="i" class="block">
+        <Cascader v-model:value="item.fields" :options="writable" placeholder="选择要赋值的变量" />
+        <div class="wk-toolbar"><RadioGroup v-model:value="item.source" size="small">
+          <RadioButton value="custom">自定义</RadioButton><RadioButton value="reference">引用变量</RadioButton>
+        </RadioGroup><Button type="text" danger @click="data.variable_list?.splice(i, 1)">移除</Button></div>
+        <Cascader v-if="item.source === 'reference'" v-model:value="item.reference" :options="variables" placeholder="选择上游结果" />
+        <template v-else>
+          <Select v-model:value="item.type" :options="['string','number','boolean','json'].map(value => ({ value }))"
+            @change="item.value = item.type === 'boolean' ? false : ''" />
+          <Switch v-if="item.type === 'boolean'" :checked="!!item.value" @change="item.value = Boolean($event)" />
+          <Textarea v-else :value="typeof item.value === 'object' ? JSON.stringify(item.value) : String(item.value ?? '')"
+            placeholder="输入值或变量表达式" @update:value="item.value = $event" />
+        </template>
+      </div>
+      <Button block type="dashed" @click="data.variable_list?.push({ fields:[], source:'custom', type:'string', reference:[], value:'' })">添加赋值规则</Button>
     </template>
     <template v-if="data.dataset_setting">
       <FormItem label="关联知识库" required>
@@ -144,6 +242,7 @@ function insert(value: string) {
       </FormItem>
     </template>
     <template v-if="budget">
+      <FormItem label="在回答中展示知识来源"><Switch v-model:checked="data.show_knowledge" /></FormItem>
       <FormItem label="用户问题" required><Cascader v-model:value="data.question_reference_address" :options="variables" /></FormItem>
       <div class="wk-toolbar">
         <FormItem label="相似度">
@@ -164,7 +263,7 @@ function insert(value: string) {
         <Cascader v-else v-model:value="data.fields" :options="variables" placeholder="选择引用变量" />
       </FormItem>
     </template>
-    <FormItem v-if="kind === 'ai-chat-node' || kind === 'question-node' || data.reply_type === 'content'">
+    <FormItem v-if="modelPrompt || kind === 'form-node' || data.reply_type === 'content'">
       <Select :value="undefined" show-search option-filter-prop="label" placeholder="插入变量" :options="variableOptions" @select="insert(String($event))" />
     </FormItem>
     <template v-if="kind === 'condition-node'">
@@ -180,7 +279,7 @@ function insert(value: string) {
           <div v-for="(rule, i) in item.conditions" :key="i" class="rule">
             <Cascader v-model:value="rule.field" :options="variables" placeholder="选择变量" />
             <Select v-model:value="rule.compare" :options="names" />
-            <Input v-if="!['is_null','is_not_null'].includes(rule.compare)" v-model:value="rule.value" placeholder="比较值" />
+            <Input v-if="!['is_null','is_not_null','is_true','is_not_true'].includes(rule.compare)" v-model:value="rule.value" placeholder="比较值" />
             <Button v-if="item.conditions.length > 1" danger type="text" @click="item.conditions.splice(i,1)">删除</Button>
           </div>
           <Button type="link" @click="item.conditions.push({ field: [], compare: 'eq', value: '' })">添加条件</Button>
@@ -223,7 +322,7 @@ function insert(value: string) {
     </template>
     <FormItem v-if="terminal.includes(kind)" label="将结果作为回答输出"><Switch v-model:checked="data.is_result" /></FormItem>
     <div class="wk-muted">{{ kinds[kind] }}输出</div>
-    <div v-for="f in info.config.fields" :key="f.value" class="wk-between"><span>{{ f.label }}</span><code>{{ f.value }}</code></div>
+    <div v-for="f in stepFields(node.data!)" :key="f.value" class="wk-between"><span>{{ f.label }}</span><code>{{ f.value }}</code></div>
   </Form>
 </template>
 

@@ -1,7 +1,17 @@
 """用户注册、邮箱验证、登录会话与密码管理。"""
 
+import base64
+import secrets
+from io import BytesIO
+from uuid import uuid4
+
 from django.conf import settings
+from django.core.cache import caches
 from drf_spectacular.utils import extend_schema
+from PIL import Image
+from PIL import ImageDraw
+from PIL import ImageFont
+from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.views import APIView
 
@@ -23,9 +33,11 @@ from core.authentication import issue_token
 from core.permissions import ProfilePermission
 from core.permissions import WorkspacePermission
 from core.response import StandardResponse
+from core.serializers import validated
 from core.swagger_schema import ACTION_RESPONSES
 from core.swagger_schema import TEXT_RESPONSES
 from core.swagger_schema import ErrorResponse
+from core.swagger_schema import StandardResponseSerializer
 
 
 class Login(PublicView):
@@ -36,7 +48,9 @@ class Login(PublicView):
         """登录成功后按前端契约直接返回令牌字符串。"""
         serializer = LoginSerializer(data=request.data, context={'request': request})
         serializer.is_valid(raise_exception=True)
-        return StandardResponse(data=issue_token(serializer.validated_data['user']))
+        # 登录接口没有预先认证，使用已校验的账户归属本次审计记录。
+        request.user = serializer.validated_data['user']
+        return StandardResponse(data=issue_token(request.user))
 
 
 class Logout(APIView):
@@ -162,4 +176,47 @@ class ResetCurrentUserPasswordView(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         request.auth.revoke()
+        return StandardResponse(data=True)
+
+
+class Captcha(PublicView):
+    """为后台登录签发短时有效的图形验证码。"""
+
+    @extend_schema(tags=['用户'], responses=StandardResponseSerializer, auth=[])
+    def get(self, request):
+        """按随机标识保存答案，避免不同会话互相覆盖。"""
+        if not settings.LOGIN_CAPTCHA:
+            return StandardResponse(data={'enabled': False})
+        answer = ''.join(secrets.choice('ABCDEFGHJKLMNPQRSTUVWXYZ23456789') for _ in range(5))
+        image = Image.new('RGB', (144, 46), '#f0f5fa')
+        canvas = ImageDraw.Draw(image)
+        font = ImageFont.load_default(size=28)
+        for _ in range(5):
+            canvas.line((0, secrets.randbelow(46), 144, secrets.randbelow(46)), fill='#afc4de', width=2)
+        for index, letter in enumerate(answer):
+            canvas.text((9 + 26 * index, 3 + secrets.randbelow(10)), letter, font=font, fill='#143954')
+        buffer = BytesIO()
+        image.save(buffer, 'PNG')
+        key = uuid4()
+        caches['user_cache'].set(f'login-captcha:{key}', answer, 60)
+        data = 'data:image/png;base64,' + base64.b64encode(buffer.getvalue()).decode()
+        return StandardResponse(data={'enabled': True, 'captcha': data, 'captcha_id': key})
+
+
+class LanguageInput(serializers.Serializer):
+    """只接受工作区支持的语言标识。"""
+
+    language = serializers.ChoiceField(choices=['zh-CN', 'zh-Hant', 'en-US'])
+
+
+class Language(APIView):
+    """当前用户的显示语言偏好。"""
+
+    permission_classes = [WorkspacePermission]
+
+    @extend_schema(tags=['用户'], request=LanguageInput, responses=ACTION_RESPONSES)
+    def post(self, request):
+        """切换语言不影响其他会话的身份或权限。"""
+        request.user.language = validated(LanguageInput, request.data)['language']
+        request.user.save(update_fields=['language', 'updated_at'])
         return StandardResponse(data=True)

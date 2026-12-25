@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { Button, Form, FormItem, Input, Popconfirm, Select, Space, Spin, Textarea, message } from 'ant-design-vue'
+import { Button, Form, FormItem, Input, InputNumber, Popconfirm, Select, Space, Spin, Textarea, message } from 'ant-design-vue'
 import * as api from '@/api/datasets'
 import type { ApplicationRef, Dataset } from '@/api/datasets'
 
@@ -20,10 +20,10 @@ onMounted(async () => {
 /** 保存变更后再同步，避免使用过时的站点入口和正文选择器。 */
 async function save(mode?: 'replace' | 'complete') {
   if (!data.value || busy.value) return
-  const { name, desc, meta, embedding_mode_id, application_id_list } = data.value
+  const { name, desc, meta, embedding_mode_id, application_id_list, file_size_limit, file_count_limit } = data.value
   busy.value = true
   try {
-    await api.save(id, { name, desc, embedding_mode_id, application_id_list, ...(data.value.type === '1' ? { meta } : {}) })
+    await api.save(id, { name, desc, embedding_mode_id, application_id_list, file_size_limit, file_count_limit, ...(data.value.type === '1' ? { meta } : {}) })
     if (mode) await api.sync(id, mode)
     message.success(mode ? '同步完成' : '数据集设置已保存')
   } catch { return } finally { busy.value = false }
@@ -45,6 +45,14 @@ async function save(mode?: 'replace' | 'complete') {
         <FormItem label="向量模型" extra="更换后将重新生成全部向量。同一应用内的知识库需使用同一向量模型。">
           <EmbeddingSelect v-model="data.embedding_mode_id" />
         </FormItem>
+        <Space wrap>
+          <FormItem label="每次上传文件数" name="file_count_limit" :rules="[{ required: true }]">
+            <InputNumber v-model:value="data.file_count_limit" :min="1" :max="1000" :precision="0" addon-after="个" />
+          </FormItem>
+          <FormItem label="单个文件大小上限" name="file_size_limit" :rules="[{ required: true }]">
+            <InputNumber v-model:value="data.file_size_limit" :min="1" :max="1000" :precision="0" addon-after="MB" />
+          </FormItem>
+        </Space>
         <FormItem label="关联应用">
           <Select v-model:value="data.application_id_list" mode="multiple" placeholder="选择可关联的应用"
             :options="apps.map(a => ({ label: a.name, value: a.id }))" option-filter-prop="label" />

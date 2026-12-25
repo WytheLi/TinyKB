@@ -10,12 +10,13 @@ export interface Member extends Omit<Person, 'id'> {
   user_id: number
   type: 'manage' | 'member'
 }
-export type Kind = 'DATASET' | 'APPLICATION'
+export type Kind = 'DATASET' | 'APPLICATION' | 'TOOL' | 'MODEL'
 export type Operation = 'MANAGE' | 'USE'
 export interface Grant {
   id: string
   name: string
   type: Kind
+  follow_role?: boolean
   operate: Record<Operation, boolean>
 }
 export type Matrix = Record<Kind, Grant[]>
@@ -29,7 +30,7 @@ export const removeMember = (id: string) => api<boolean>('/team/member/' + id, '
 export const permissions = (id: string) => api<Matrix>('/team/member/' + id)
 export const updatePermissions = (id: string, rows: Grant[]) =>
   api<Matrix>('/team/member/' + id, 'PUT', {
-    team_member_permission_list: rows.map(row => ({ target_id: row.id, type: row.type, operate: row.operate }))
+    team_member_permission_list: rows.map(row => ({ target_id: row.id, type: row.type, operate: row.operate, ...(row.follow_role !== undefined && { follow_role: row.follow_role }) }))
   })
 
 export interface Provider { provider: string; name: string }
@@ -56,6 +57,7 @@ export interface ModelInfo {
   is_active: boolean
   user_id?: number
   username?: string
+  can_manage?: boolean
   permission_type?: 'PUBLIC' | 'PRIVATE'
   status?: 'SUCCESS' | 'DOWNLOAD' | 'ERROR' | 'PAUSE_DOWNLOAD'
   meta?: DownloadInfo

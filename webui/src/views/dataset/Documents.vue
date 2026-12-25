@@ -1,12 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Badge, Button, Form, FormItem, Input, InputNumber, InputSearch, Modal, Select, Space, Switch, Table, Textarea, Tooltip, message } from 'ant-design-vue'
+import { Badge, Button, Dropdown, Form, FormItem, Input, InputNumber, InputSearch, Menu, MenuItem, Modal, Select, Space, Switch, Table, Textarea, Tooltip, RadioGroup, message } from 'ant-design-vue'
 import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue'
-import { FileExcelOutlined, QuestionCircleOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import { FileZipOutlined, FileDoneOutlined, FileExcelOutlined, QuestionCircleOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import { api, type Page } from '@/api/workspace'
 
-import { downloadSheet, rebuild, downloadText, getDataset, type Segment } from '@/api/datasets'
+import { downloadFile, downloadSheet, rebuild, submitTask, downloadText, getDataset, type Segment } from '@/api/datasets'
 import GenerateDialog from './GenerateDialog.vue'
 import MoveDialog from './MoveDialog.vue'
 import SyncDialog from './SyncDialog.vue'
@@ -20,7 +20,13 @@ interface DocumentRow {
   name: string
   char_length: number
   paragraph_count: number
-  status: '0' | '1' | '2' | '3' | '4'
+  status: '0' | '1' | '2' | '3' | '4' | '5'
+  index_state?: string
+  generate_state?: string
+  sync_state?: string
+  status_meta?: { aggs: { status: string; count: number }[] }
+  source_file_id?: string
+  source_file_name?: string
   is_active: boolean
   create_time: string
   update_time: string
@@ -42,6 +48,7 @@ const selected = ref<string[]>([])
 const generation = ref<InstanceType<typeof GenerateDialog>>()
 const move = ref<InstanceType<typeof MoveDialog>>()
 const site = ref(false)
+const canManage = ref(true)
 const sync = ref<InstanceType<typeof SyncDialog>>()
 const showWeb = ref(false)
 const showSettings = ref(false)
@@ -49,10 +56,46 @@ const configuring = ref<DocumentRow>()
 const webForm = reactive({ urls: '', selector: '' })
 const hitFilter = ref<string>()
 const statusFilter = ref<string>()
+const orderBy = ref('-create_time')
+const ordering = [
+  { value: '-create_time', label: '最近创建' }, { value: 'create_time', label: '最早创建' },
+  { value: '-update_time', label: '最近更新' }, { value: 'update_time', label: '最早更新' },
+  { value: '-char_length', label: '字符数从多到少' }, { value: 'char_length', label: '字符数从少到多' },
+  { value: '-paragraph_count', label: '分段从多到少' }, { value: 'paragraph_count', label: '分段从少到多' }
+]
+const taskTypes = ['向量化', '生成问题', '同步']
+const stateText: Record<string, string> = {
+  n: '未执行', '0': '排队中', '1': '执行中', '2': '成功', '3': '失败', '5': '已取消'
+}
+
+/** 接口允许按任务类型单独撤销，已经完成的批次会被保留。 */
+function activeTask(row: DocumentRow) {
+  return [row.index_state, row.generate_state, row.sync_state].findIndex(state => state === '0' || state === '1') + 1
+}
+
+/** 后端把每种状态相同的分段合并计数，按任务分别展示剩余数。 */
+function remaining(row: DocumentRow) {
+  const task = activeTask(row)
+  if (!task || !row.status_meta) return ''
+  const count = row.status_meta.aggs.reduce((n, item) =>
+    n + (['0', '1'].includes(item.status.at(-task) || '') ? item.count : 0), 0)
+  return count ? '剩余 ' + count + ' 段' : ''
+}
+
+async function cancelTask(type: number, row?: DocumentRow) {
+  if (!type || saving.value) return
+  saving.value = true
+  try {
+    if (row) await api(endpoint.value + '/' + row.id + '/cancel_task', 'PUT', { type })
+    else await api(endpoint.value + '/batch_cancel_task', 'PUT', { type, id_list: selected.value })
+    await refresh()
+    message.success('已取消未完成的任务')
+  } catch { return } finally { saving.value = false }
+}
 const activeFilter = ref<string>()
 const statuses = [
   { value: '0', label: '向量化中' }, { value: '1', label: '成功' }, { value: '2', label: '失败' },
-  { value: '3', label: '排队中' }, { value: '4', label: '生成问题中' }
+  { value: '3', label: '排队中' }, { value: '4', label: '生成问题中' }, { value: '5', label: '已取消' }
 ]
 const settings = reactive({
   method: 'optimization', threshold: 0.9, source: '', selector: ''
@@ -76,7 +119,8 @@ async function bulk(method: 'PUT' | 'DELETE') {
     if (!ids.length || saving.value) return
     saving.value = true
     try {
-      await api(url, method, { id_list: ids }, method === 'PUT' ? { async: 'true' } : undefined)
+      if (method === 'PUT') await submitTask(url, { id_list: ids })
+      else await api(url, method, { id_list: ids })
       await refresh()
       message.success(method === 'DELETE' ? '已删除选中文档' : '已提交同步')
     } finally { saving.value = false }
@@ -96,14 +140,24 @@ async function bulk(method: 'PUT' | 'DELETE') {
   }
 }
 
+const selectedIndex = ref<string[]>([])
+const reindexAll = ref(false)
+
+/** 重试未完成的分段或重建全部，网页正文保持不变。 */
+function chooseIndex(ids: string[]) {
+  reindexAll.value = false
+  selectedIndex.value = [...ids]
+}
+
 /** 只重建文档向量，手工修改的正文和 Web 来源保持不变。 */
-async function reindex(ids: string[]) {
+async function reindex(ids: string[], states?: string[]) {
   if (saving.value) return
   saving.value = true
   try {
-    await rebuild(datasetId.value, ids)
+    await rebuild(datasetId.value, ids, states)
+    selectedIndex.value = []
     await refresh()
-    message.success('文档向量已更新')
+    message.success('已提交向量化任务')
   } catch { return } finally { saving.value = false }
 }
 
@@ -173,12 +227,12 @@ const columns: TableColumnsType<DocumentRow> = [
   { title: '文件名称', key: 'name', width: 265 },
   { title: '字符数', key: 'length', width: 92, align: 'right' },
   { title: '分段', dataIndex: 'paragraph_count', width: 76, align: 'right' },
-  { title: '文件状态', key: 'status', width: 104 },
+  { title: '文件状态', key: 'status', width: 145 },
   { title: '启用状态', key: 'active', width: 96 },
   { title: '命中处理方式', key: 'handling', width: 155 },
   { title: '创建时间', dataIndex: 'create_time', key: 'time', width: 175 },
   { title: '更新时间', dataIndex: 'update_time', key: 'timeUpdated', width: 175 },
-  { title: '操作', key: 'actions', width: 210, fixed: 'right' }
+  { title: '操作', key: 'actions', width: 260, fixed: 'right' }
 ]
 let revision = 0
 let timer: number | undefined
@@ -191,7 +245,7 @@ async function load(silent = false) {
     const result = await api<Page<DocumentRow>>(
       `${endpoint.value}/${pagination.current}/${pagination.pageSize}`, 'GET', undefined, {
         name: applied.value || undefined, hit_handling_method: hitFilter.value,
-        status: statusFilter.value, is_active: activeFilter.value
+        status: statusFilter.value, is_active: activeFilter.value, order_by: orderBy.value
       }
     )
     if (current !== revision) return
@@ -246,7 +300,7 @@ async function saveName() {
 
 /** 按服务端处理结果重新读取状态，失败时保留原有开关位置。 */
 function confirmRefresh(row: DocumentRow) {
-  if (row.type !== '1') return reindex([row.id])
+  if (row.type !== '1') return chooseIndex([row.id])
   if (!row.meta?.source_url) {
     message.info('请先设置文档地址')
     return configure(row)
@@ -263,7 +317,7 @@ async function update(row: DocumentRow, retry = false) {
   saving.value = true
   try {
     const url = endpoint.value + '/' + row.id
-    if (retry) await api(url + '/sync', 'PUT', undefined, { async: 'true' })
+    if (retry) await submitTask(url + '/sync')
     else await api(url, 'PUT', { is_active: !row.is_active })
     message.success(retry ? '已提交刷新' : row.is_active ? '禁用成功' : '启用成功')
     await load(true)
@@ -301,7 +355,10 @@ watch(datasetId, async id => {
   search()
   try {
     const dataset = await getDataset(id)
-    if (datasetId.value === id) site.value = dataset.type === '1'
+    if (datasetId.value === id) {
+      site.value = dataset.type === '1'
+      canManage.value = dataset.can_manage !== false
+    }
   } catch { return }
 }, { immediate: true })
 
@@ -318,11 +375,13 @@ onBeforeUnmount(() => window.clearInterval(timer))
   <section class="wk-panel">
     <div class="wk-toolbar documents">
       <h2>文档</h2>
-      <Button type="primary" @click="router.push({ path: '/dataset/upload', query: { id: datasetId } })">
+      <Button v-if="canManage" type="primary" @click="router.push({ path: '/dataset/upload', query: { id: datasetId } })">
         <UploadOutlined /> 上传文档
       </Button>
-      <Button @click="showWeb = true">导入网页</Button>
-      <Button v-if="site" @click="sync?.open(datasetId)">同步知识库</Button>
+      <Button v-if="canManage" @click="showWeb = true">导入网页</Button>
+      <Button v-if="canManage && site" @click="sync?.open(datasetId)">同步知识库</Button>
+      <Button v-if="canManage" @click="generation?.open([])">整库生成问题</Button>
+      <Select v-model:value="orderBy" aria-label="文档排序" style="width: 150px" :options="ordering" @change="search" />
       <Select v-model:value="statusFilter" placeholder="文件状态" style="width: 136px" :options="statuses" allow-clear @change="search" />
       <Select v-model:value="activeFilter" placeholder="启用状态" style="width: 120px"
         :options="[{ label: '启用', value: 'true' }, { label: '禁用', value: 'false' }]" allow-clear @change="search" />
@@ -330,18 +389,26 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <InputSearch v-model:value="query" placeholder="按文档名称搜索" allow-clear class="filter"
         @search="search" @blur="query.trim() !== applied && search()" />
     </div>
-    <Space v-if="selected.length" wrap class="selection">
+    <Space v-if="canManage && selected.length" wrap class="selection">
       <span>已选 {{ selected.length }} 篇文档</span>
       <Button type="link" @click="selected = []">取消选择</Button>
       <Button :disabled="saving" @click="bulk('PUT')">同步文档</Button>
-      <Button :disabled="saving" @click="reindex(selected)">重新向量化</Button>
+      <Button :disabled="saving" @click="chooseIndex(selected)">重新向量化</Button>
+      <Dropdown :disabled="saving" :trigger="['click']">
+        <Button>取消任务</Button>
+        <template #overlay>
+          <Menu>
+            <MenuItem v-for="(title, index) in taskTypes" :key="title" @click="cancelTask(index + 1)">{{ title }}</MenuItem>
+          </Menu>
+        </template>
+      </Dropdown>
       <Button :disabled="saving" @click="generation?.open(selected)">生成关联问题</Button>
       <Button :disabled="saving" @click="move?.open(selected)">迁移</Button>
       <Button :disabled="saving" @click="configure()">设置命中方式</Button>
       <Button danger :disabled="saving" @click="bulk('DELETE')">批量删除</Button>
     </Space>
-    <Table :row-selection="{ preserveSelectedRowKeys: true, selectedRowKeys: selected, onChange: keys => selected = keys.map(String) }" row-key="id" :columns="columns" :data-source="rows" :custom-row="rowEvents"
-      :pagination="pagination" :loading="busy" :scroll="{ x: 1350 }" @change="changePage">
+    <Table :row-selection="canManage ? { preserveSelectedRowKeys: true, selectedRowKeys: selected, onChange: keys => selected = keys.map(String) } : undefined" row-key="id" :columns="columns" :data-source="rows" :custom-row="rowEvents"
+      :pagination="pagination" :loading="busy" :scroll="{ x: 1450 }" @change="changePage">
       <template #bodyCell="{ column, record, text }">
         <template v-if="column.key === 'name'">
           <Space v-if="editing === record.id" @click.stop>
@@ -352,21 +419,27 @@ onBeforeUnmount(() => window.clearInterval(timer))
           </Space>
           <div v-else class="filename">
             <RouterLink :to="`/dataset/${datasetId}/${record.id}`" :title="record.name" @click.stop>{{ record.name }}</RouterLink>
-            <Tooltip title="重命名">
+            <Tooltip v-if="canManage" title="重命名">
               <Button type="text" size="small" aria-label="重命名" @click.stop="edit(record as DocumentRow)"><EditOutlined /></Button>
             </Tooltip>
           </div>
         </template>
         <template v-else-if="column.key === 'length'">{{ record.char_length.toLocaleString() }}</template>
         <template v-else-if="column.key === 'status'">
+          <Tooltip :title="'向量化 ' + (stateText[record.index_state] || '—') + ' · 生成问题 ' + (stateText[record.generate_state] || '—') + ' · 同步 ' + (stateText[record.sync_state] || '—')">
           <Badge v-if="record.status === '1'" status="success" text="成功" />
           <Badge v-else-if="record.status === '2'" status="error" text="失败" />
           <Badge v-else-if="record.status === '3'" status="default" text="排队中" />
           <Badge v-else-if="record.status === '4'" status="processing" text="生成问题中" />
-          <Badge v-else status="processing" text="向量化中" />
+          <Badge v-else-if="record.status === '5'" status="default" text="已取消" />
+          <Badge v-else status="processing" :text="record.sync_state === '1' ? '同步中' : '向量化中'" />
+          </Tooltip>
+          <Button v-if="canManage && activeTask(record as DocumentRow)" type="link" size="small" aria-label="取消当前任务"
+            :disabled="saving" @click.stop="cancelTask(activeTask(record as DocumentRow), record as DocumentRow)">取消</Button>
+          <div class="wk-muted">{{ remaining(record as DocumentRow) }}</div>
         </template>
         <span v-else-if="column.key === 'active'" @click.stop>
-          <Switch :checked="record.is_active" :disabled="saving" size="small" aria-label="启用文档" @change="update(record as DocumentRow)" />
+          <Switch :checked="record.is_active" :disabled="saving || !canManage" size="small" aria-label="启用文档" @change="update(record as DocumentRow)" />
         </span>
         <template v-else-if="column.key === 'handling'">
           {{ record.hit_handling_method === 'directly_return' ? '直接回答 ≥ ' + record.directly_return_similarity : '模型优化' }}
@@ -374,7 +447,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <template v-else-if="column.key === 'time' || column.key === 'timeUpdated'">
           {{ new Date(text).toLocaleString('zh-CN', { hour12: false }) }}
         </template>
-        <Space v-else-if="column.key === 'actions'" :size="4" @click.stop>
+        <Space v-else-if="canManage && column.key === 'actions'" :size="4" @click.stop>
           <Tooltip title="文档设置">
             <Button type="text" size="small" aria-label="文档设置" @click="configure(record as DocumentRow)"><SettingOutlined /></Button>
           </Tooltip>
@@ -387,6 +460,14 @@ onBeforeUnmount(() => window.clearInterval(timer))
           <Tooltip title="导出 Excel">
             <Button type="text" size="small" aria-label="导出 Excel" @click="downloadSheet(record.name, endpoint + '/' + record.id + '/export')"><FileExcelOutlined /></Button>
           </Tooltip>
+          <Tooltip title="导出 ZIP（含插图）">
+            <Button type="text" size="small" aria-label="导出 ZIP"
+              @click="downloadFile(record.name + '.zip', endpoint + '/' + record.id + '/export_zip')"><FileZipOutlined /></Button>
+          </Tooltip>
+          <Tooltip v-if="record.source_file_id" title="下载原文件">
+            <Button type="text" size="small" aria-label="下载原文件"
+              @click="downloadFile(record.source_file_name || record.name, endpoint + '/' + record.id + '/download_source_file')"><FileDoneOutlined /></Button>
+          </Tooltip>
           <Tooltip title="导出 Markdown">
             <Button type="text" size="small" aria-label="导出文档" @click="exportDocument(record as DocumentRow)"><DownloadOutlined /></Button>
           </Tooltip>
@@ -398,7 +479,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
           </Tooltip>
         </Space>
       </template>
-      <template #footer>
+      <template v-if="canManage" #footer>
         <Space v-if="editing === 'new'">
           <Input v-model:value="name" :maxlength="150" autofocus placeholder="请输入文档名称"
             @pressEnter="saveName" @keydown.esc="editing = ''" />
@@ -411,6 +492,14 @@ onBeforeUnmount(() => window.clearInterval(timer))
     <SyncDialog ref="sync" @synced="refresh" />
     <GenerateDialog ref="generation" :dataset="datasetId" @changed="refresh" />
     <MoveDialog ref="move" :dataset="datasetId" @moved="refresh" />
+    <Modal :open="selectedIndex.length > 0" title="重新向量化" ok-text="开始" cancel-text="取消"
+      :confirm-loading="saving" @cancel="selectedIndex = []"
+      @ok="reindex(selectedIndex, reindexAll ? undefined : ['0', '1', '3', '4', '5', 'n'])">
+      <RadioGroup v-model:value="reindexAll" :options="[
+        { value: false, label: '仅重试未成功的分段' }, { value: true, label: '全部分段' }
+      ]" />
+      <p class="wk-muted">使用当前知识库的向量模型，保留手工编辑的分段和问题。</p>
+    </Modal>
     <Modal v-model:open="showWeb" title="导入网页" ok-text="导入" cancel-text="取消" :confirm-loading="saving"
       :ok-button-props="{ disabled: !webForm.urls.trim() }" @ok="importWeb">
       <Form layout="vertical">

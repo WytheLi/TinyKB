@@ -36,7 +36,10 @@ def default_model_setting():
         'prompt': '已知信息：\n{data}\n回答要求：\n'
         '请基于资料使用与问题相同的语言回答，不要提及 <data> 标签。'
         '未找到相关信息时请说明并建议咨询技术支持或查阅官方文档。'
-        '使用 Markdown 排版，完整保留相关图片、链接和代码。\n问题：\n{question}'
+        '使用 Markdown 排版，完整保留相关图片、链接和代码。\n问题：\n{question}',
+        'reasoning_content_enable': False,
+        'reasoning_content_start': '<think>',
+        'reasoning_content_end': '</think>',
     }
 
 
@@ -55,13 +58,14 @@ class Application(ApplicationEntity):
     """问答应用，可以绑定模型和多个知识库。"""
 
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    folder = models.ForeignKey('setting.Folder', null=True, blank=True, on_delete=models.SET_NULL)
     name = models.CharField(max_length=128)
     desc = models.CharField(max_length=512, default='', blank=True)
     icon = models.CharField(max_length=256, default='', blank=True)
     dataset_setting = models.JSONField(default=default_dataset_setting)
     model_setting = models.JSONField(default=default_model_setting)
     problem_optimization = models.BooleanField(default=False)
-    prologue = models.CharField(max_length=4096, default='', blank=True)
+    prologue = models.CharField(max_length=40960, default='', blank=True)
     type = models.CharField(max_length=16, choices=[('SIMPLE', '简易'), ('WORK_FLOW', '工作流')], default='SIMPLE')
     # 设计器只编辑草稿。对外调用从最后一次发布的版本中读取流程。
     work_flow = models.JSONField(default=dict, blank=True)
@@ -77,6 +81,10 @@ class Application(ApplicationEntity):
     stt_model_enable = models.BooleanField(default=False)
     tts_model_enable = models.BooleanField(default=False)
     tts_type = models.CharField(max_length=20, default='BROWSER')
+    tts_autoplay = models.BooleanField(default=False)
+    stt_autosend = models.BooleanField(default=False)
+    file_upload_enable = models.BooleanField(default=False)
+    file_upload_setting = models.JSONField(default=dict, blank=True)
     clean_time = models.PositiveIntegerField(default=180)
     example = models.JSONField(default=list, blank=True)
     dialogue_number = models.PositiveSmallIntegerField(default=0)
@@ -99,6 +107,8 @@ class WorkFlowVersion(ApplicationEntity):
     name = models.CharField(max_length=128)
     publish_user_name = models.CharField(max_length=150)
     work_flow = models.JSONField()
+    # 原有版本只有画布。新版本另存可恢复的应用参数，不复制 API 密钥及授权信息。
+    snapshot = models.JSONField(default=dict, blank=True)
 
     class Meta:
         """最新发布的快照优先，改名不会改变生效顺序。"""
@@ -149,6 +159,8 @@ class ApplicationAccessToken(BaseModel):
     white_list = models.JSONField(default=list, blank=True)
     show_source = models.BooleanField(default=False)
     show_history = models.BooleanField(default=True)
+    show_exec = models.BooleanField(default=False)
+    language = models.CharField(max_length=16, blank=True, default='')
     authentication = models.BooleanField(default=False)
     password_hash = models.CharField(max_length=256, blank=True, default='')
 
@@ -205,6 +217,9 @@ class ChatRecord(ApplicationEntity):
     index = models.PositiveIntegerField()
     problem_text = models.TextField(max_length=102400)
     answer_text = models.TextField()
+    reasoning_content = models.TextField(default='', blank=True)
+    attachments = models.JSONField(default=list, blank=True)
+    pending_form = models.JSONField(null=True, blank=True)
     message_tokens = models.PositiveIntegerField(default=0)
     answer_tokens = models.PositiveIntegerField(default=0)
     details = models.JSONField(default=dict, blank=True)
@@ -224,3 +239,22 @@ class ChatRecord(ApplicationEntity):
         db_table = 'application_chat_record'
         ordering = ['index']
         constraints = [models.UniqueConstraint(fields=['chat', 'index'], name='unique_chat_round')]
+
+
+class ChatFile(ApplicationEntity):
+    """附件先绑定签发的会话与参与者，回答成功后再关联持久记录。"""
+
+    chat_id = models.UUIDField(db_index=True)
+    participant = models.CharField(max_length=96)
+    record = models.ForeignKey(ChatRecord, on_delete=models.CASCADE, null=True, related_name='files')
+    name = models.CharField(max_length=255)
+    kind = models.CharField(max_length=12)
+    content_type = models.CharField(max_length=128)
+    size = models.PositiveIntegerField()
+    content = models.BinaryField()
+    text = models.TextField(blank=True)
+
+    class Meta:
+        """正文与二进制仅在发送附件或下载时查询。"""
+
+        db_table = 'application_chat_file'

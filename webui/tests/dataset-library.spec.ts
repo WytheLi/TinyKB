@@ -25,7 +25,7 @@ async function mockWorkspace(page: Page) {
       '/user': { id: 1, username: 'tester', email: 'test@example.org' },
       '/dataset/guide': { id: 'guide', name: '手册', type: '0' },
       '/dataset/document/split_pattern': [],
-      '/dataset/document/split': [{ name: '说明.md', content: [{ title: '安装', content: '启动服务' }] }],
+      '/dataset/guide/document/split': [{ name: '说明.md', source_file_id: 'private-file', content: [{ title: '安装', content: '启动服务' }] }],
       '/model': [{ id: 'emb', name: '中文向量', model_name: 'vector', is_active: true, status: 'SUCCESS' }],
       '/dataset/guide/model': [{ id: 'llm', name: '问答模型', model_name: 'chat' }],
       '/dataset/guide/document/qa': [document],
@@ -59,7 +59,7 @@ test('上传文档时按编辑后的标题关联问题', async ({ page }) => {
   await expect(page.getByText('文档已导入')).toBeVisible()
   expect(writes).toContainEqual({
     method: 'POST', path: '/dataset/guide/document/_bach',
-    data: [{ name: '说明.md', paragraphs: [{ title: '如何安装', content: '启动服务', problem_list: ['如何安装'] }] }]
+    data: [{ name: '说明.md', source_file_id: 'private-file', paragraphs: [{ title: '如何安装', content: '启动服务', problem_list: ['如何安装'] }] }]
   })
 })
 
@@ -147,4 +147,40 @@ test('直接上传问答文件并显示导入统计', async ({ page }) => {
   expect((await call).headers()['content-type']).toContain('multipart/form-data')
   await expect(page.getByText('文档已导入')).toBeVisible()
   await expect(page.getByText('说明书', { exact: true })).toBeVisible()
+})
+
+test('调整分段顺序按文档发送目标位置并即时更新列表', async ({ page }) => {
+  await mockWorkspace(page)
+  const records = ['甲', '乙'].map((title, index) => ({
+    id: 'p' + index, title, content: title + '正文', dataset_id: 'guide', document_id: 'doc',
+    is_active: true, position: index + 1
+  }))
+  await page.route('**/doc/paragraph/1/20', route => route.fulfill({
+    json: { code: 200, data: { total: 2, current: 1, size: 20, records } }
+  }))
+  await page.goto('/dataset/guide/doc')
+  const request = page.waitForRequest(r => r.url().includes('/adjust_position?'))
+  await page.getByRole('button', { name: '下移分段' }).first().click()
+  const query = new URL((await request).url()).searchParams
+  expect(query.get('paragraph_id')).toBe('p0')
+  expect(query.get('new_position')).toBe('2')
+  await expect(page.locator('.paragraph strong').first()).toHaveText('乙')
+})
+
+test('显示任务剩余分段并按原任务类型取消', async ({ page }) => {
+  const writes = await mockWorkspace(page)
+  const row = {
+    id: 'job', name: '处理中', char_length: 2, paragraph_count: 1, status: '4', generate_state: '1',
+    status_meta: { aggs: [{ status: 'n12', count: 1 }] }, source_file_id: 'source', source_file_name: '原件.md'
+  }
+  await page.route(url => url.pathname.endsWith('/guide/document/1/10'), route => route.fulfill({
+    json: { code: 200, data: { total: 1, current: 1, size: 10, records: [row] } }
+  }))
+  await page.goto('/dataset/guide/document')
+  await expect(page.getByText('剩余 1 段')).toBeVisible()
+  await expect(page.getByRole('button', { name: '下载原文件' })).toBeVisible()
+  await page.getByRole('button', { name: '取消当前任务' }).click()
+  await expect.poll(() => writes).toContainEqual({
+    method: 'PUT', path: '/dataset/guide/document/job/cancel_task', data: { type: 2 }
+  })
 })

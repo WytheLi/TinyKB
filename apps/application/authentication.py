@@ -21,6 +21,7 @@ from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import Throttled
 
 from apps.setting.access import require_access
+from apps.users.serializers.account import validate_captcha
 from core.authentication import JWTTokenAuthentication
 from core.exceptions import AppAuthenticationFailed
 from core.permissions import WorkspacePermission
@@ -52,7 +53,7 @@ def fingerprint(value):
     return sha256(value.encode()).hexdigest()
 
 
-def exchange_access_token(access_token, previous='', password='', client=''):
+def exchange_access_token(access_token, previous='', password='', client='', *, captcha=None):
     """公开链接换取独立、限时的访客会话。"""
     link = ApplicationAccessToken.objects.filter(
         access_token=access_token, is_active=True, application__user__is_active=True
@@ -69,7 +70,8 @@ def exchange_access_token(access_token, previous='', password='', client=''):
         # 限制每个来源重复尝试。只记录摘要和次数，绝不缓存原始口令。
         key = 'share-login:' + fingerprint(access_token + ':' + client)
         if not password:
-            raise PermissionDenied('请输入访问密码')
+            raise PermissionDenied('请输入访问密码和图形验证码' if settings.LOGIN_CAPTCHA else '请输入访问密码')
+        validate_captcha(captcha or {})
         cache.add(key, 0, 300)
         if cache.incr(key) > 10:
             raise Throttled(detail='尝试过于频繁，请稍后再试')
@@ -244,4 +246,5 @@ def application_for(request, application_id, permission='USE', *, logs=False):
         return auth.application
     # 工作区请求只需要所有者和模型编号，具体模型在发起对话时才按权限加载。
     application = get_object_or_404(Application.objects.select_related('user'), pk=application_id)
-    return require_access(application, request.user, 'APPLICATION', permission)
+    # 仅有调用权的共享成员不能读取、导出或批量标注其他人的对话日志。
+    return require_access(application, request.user, 'APPLICATION', 'MANAGE' if logs else permission)

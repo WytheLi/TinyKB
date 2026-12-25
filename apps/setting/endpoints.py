@@ -20,10 +20,19 @@ LOCAL = 'model_local_provider'
 XINFERENCE = 'model_xinference_provider'
 VLLM = 'model_vllm_provider'
 BAILIAN = 'aliyun_bai_lian_model_provider'
+ANTHROPIC = 'model_anthropic_provider'
+SILICON = 'model_siliconCloud_provider'
+REGOLO = 'model_regolo_provider'
+TENCENT_CLOUD = 'model_tencent_cloud_provider'
 SELF_HOSTED = (OLLAMA, XINFERENCE, VLLM)
 
 # 供应商 API 地址与模型目录分离。Ollama 为自建服务，需部署者显式指定地址。
 CLOUD_BASES = {
+    ANTHROPIC: 'https://api.anthropic.com/v1',
+    SILICON: 'https://api.siliconflow.cn/v1',
+    REGOLO: 'https://api.regolo.ai/v1',
+    TENCENT_CLOUD: 'https://api.lkeap.cloud.tencent.com/v1',
+    BAILIAN: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     DEEPSEEK: 'https://api.deepseek.com',
     QWEN: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
     GLM: 'https://open.bigmodel.cn/api/paas/v4',

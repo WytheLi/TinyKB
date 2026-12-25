@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Button, Card, Checkbox, Empty, InputSearch, Modal, Select, Space, Spin, Switch, Tooltip, message } from 'ant-design-vue'
-import { QuestionCircleOutlined, ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SwapOutlined } from '@ant-design/icons-vue'
+import { ArrowUpOutlined, ArrowDownOutlined, QuestionCircleOutlined, ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SwapOutlined } from '@ant-design/icons-vue'
 import { api, mergePage, type Page } from '@/api/workspace'
 import ParagraphDialog from '@/components/workspace/ParagraphDialog.vue'
 
@@ -14,6 +14,9 @@ interface Paragraph {
   dataset_id: string
   document_id: string
   title: string
+  position: number
+  index_state?: string
+  generate_state?: string
   content: string
   is_active: boolean
 }
@@ -28,6 +31,8 @@ const selected = ref<string[]>([])
 const generation = ref<InstanceType<typeof GenerateDialog>>()
 const move = ref<InstanceType<typeof MoveDialog>>()
 const sourceUrl = ref('')
+const canManage = ref(true)
+const dragged = ref<Paragraph>()
 
 /** 每次重新检索或移动后重置选中记录。 */
 function resetSelection() {
@@ -37,6 +42,10 @@ function resetSelection() {
 
 /** 选择状态下点击卡片只改变选择，正常状态打开详情。 */
 function activate(item: Paragraph) {
+  if (!canManage.value) {
+    Modal.info({ title: item.title || '分段详情', content: item.content, okText: '关闭' })
+    return
+  }
   if (!selecting.value) return dialog.value?.open(item)
   if (selected.value.includes(item.id)) selected.value = selected.value.filter(id => id !== item.id)
   else selected.value.push(item.id)
@@ -99,9 +108,10 @@ watch(doc, async path => {
   query.value = ''
   void load(true)
   try {
-    const result = await api<{ name: string; meta?: { source_url?: string } }>(path)
+    const result = await api<{ name: string; can_manage?: boolean; meta?: { source_url?: string } }>(path)
     if (doc.value === path) {
       heading.value = result.name
+      canManage.value = result.can_manage !== false
       sourceUrl.value = result.meta?.source_url || ''
     }
   } catch { return }
@@ -116,6 +126,21 @@ watch(sentinel, element => {
   if (element) observer.observe(element)
 }, { flush: 'post' })
 onBeforeUnmount(() => observer.disconnect())
+
+/** 仅在未过滤的列表中调整位置，避免隐藏分段导致可见顺序与实际顺序不一致。 */
+async function reorder(item: Paragraph, target: number) {
+  if (!canManage.value || applied.value || pending.value || busy.value || target === item.position || target < 1 || target > total.value) return
+  pending.value = item.id
+  const current = revision
+  try {
+    await api(endpoint.value + '/adjust_position', 'PUT', {}, { paragraph_id: item.id, new_position: target })
+    if (current !== revision) return
+    if (target > rows.value.length) return await load(true)
+    rows.value.splice(item.position - 1, 1)
+    rows.value.splice(target - 1, 0, item)
+    rows.value.forEach((row, index) => { row.position = index + 1 })
+  } catch { return } finally { pending.value = '' }
+}
 
 async function toggle(item: Paragraph) {
   if (pending.value) return
@@ -136,6 +161,7 @@ function remove(item: Paragraph) {
       const index = rows.value.findIndex(row => row.id === item.id)
       if (index >= 0) {
         rows.value.splice(index, 1)
+        if (!applied.value) rows.value.forEach((row, i) => { row.position = i + 1 })
         total.value--
       }
       message.success('删除成功')
@@ -165,8 +191,8 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
         <Button danger :disabled="!selected.length" @click="deleteSelection">批量删除</Button>
         <Button @click="resetSelection">取消选择</Button>
       </template>
-      <Button v-else :disabled="!rows.length" @click="selecting = true">批量选择</Button>
-      <Button type="primary" @click="dialog?.open()"><PlusOutlined /> 添加分段</Button>
+      <Button v-else-if="canManage" :disabled="!rows.length" @click="selecting = true">批量选择</Button>
+      <Button v-if="canManage" type="primary" @click="dialog?.open()"><PlusOutlined /> 添加分段</Button>
     </div>
     <p v-if="/^https?:\/\//i.test(sourceUrl)">文档地址 <a :href="sourceUrl" target="_blank" rel="noopener noreferrer">{{ sourceUrl }}</a></p>
     <div class="wk-toolbar filters">
@@ -181,30 +207,40 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
       <Empty v-if="!rows.length" :description="applied ? '没有匹配的分段' : '暂无分段'" />
       <div v-else class="grid">
         <Card v-for="item in rows" :key="item.id" hoverable class="paragraph" :class="{ inactive: !item.is_active }"
+          :draggable="canManage && !selecting && !applied && !pending && !!item.position"
+          @dragstart="dragged = item" @dragover.prevent @drop.prevent="dragged && reorder(dragged, item.position)" @dragend="dragged = undefined"
           tabindex="0" @click="activate(item)" @keydown.enter.self="activate(item)">
           <div class="summary">
             <Checkbox v-if="selecting" :checked="selected.includes(item.id)" aria-label="选择分段"
               @click.stop @change="activate(item)" />
+            <span v-if="item.position" class="wk-muted">#{{ item.position }}</span>
             <strong :title="item.title">{{ item.title || '—' }}</strong>
             <span @click.stop>
-              <Switch :checked="item.is_active" :loading="pending === item.id" size="small" aria-label="启用分段"
+              <Switch :disabled="!canManage" :checked="item.is_active" :loading="pending === item.id" size="small" aria-label="启用分段"
                 @change="toggle(item)" />
             </span>
           </div>
           <p>{{ item.content }}</p>
           <div class="summary">
             <span class="wk-muted">{{ item.content.length.toLocaleString() }} 个字符</span>
-            <Tooltip v-if="!selecting" title="生成关联问题">
+            <span v-if="item.generate_state === '3' || item.index_state === '3'" class="wk-muted">{{ item.index_state === '3' ? '向量化失败' : '生成失败' }}</span>
+            <template v-if="canManage && !selecting && !applied && item.position && total > 1">
+              <Button type="text" size="small" aria-label="上移分段" :disabled="!!pending || item.position === 1"
+                @click.stop="reorder(item, item.position - 1)"><ArrowUpOutlined /></Button>
+              <Button type="text" size="small" aria-label="下移分段" :disabled="!!pending || item.position === total"
+                @click.stop="reorder(item, item.position + 1)"><ArrowDownOutlined /></Button>
+            </template>
+            <Tooltip v-if="canManage && !selecting" title="生成关联问题">
               <Button type="text" size="small" aria-label="生成分段问题" @click.stop="generation?.open([item.id])">
                 <QuestionCircleOutlined />
               </Button>
             </Tooltip>
-            <Tooltip v-if="!selecting" title="迁移分段">
+            <Tooltip v-if="canManage && !selecting" title="迁移分段">
               <Button type="text" size="small" aria-label="迁移分段" @click.stop="move?.open([item.id])">
                 <SwapOutlined />
               </Button>
             </Tooltip>
-            <Tooltip v-if="!selecting" title="删除">
+            <Tooltip v-if="canManage && !selecting" title="删除">
               <Button type="text" size="small" danger aria-label="删除分段" @click.stop="remove(item)">
                 <DeleteOutlined />
               </Button>

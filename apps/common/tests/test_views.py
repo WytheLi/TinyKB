@@ -104,6 +104,7 @@ class CommonViewsTests(TestCase):
                 'is_active',
                 'phone',
                 'nick_name',
+                'language',
                 'date_joined',
                 'must_change_password',
             },

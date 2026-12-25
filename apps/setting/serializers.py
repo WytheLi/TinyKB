@@ -231,6 +231,7 @@ class ModelSerializer(serializers.ModelSerializer):
         viewer = self.context.get('viewer')
         if viewer and viewer.pk != instance.user_id:
             # 公开仅授予使用权限，第三方看不到凭据字段或个人部署信息。
+            result['can_manage'] = getattr(instance, 'can_manage', False)
             return result
         result['credential'] = {
             k: providers.MASK if k.endswith(providers.SECRET_SUFFIXES) else v

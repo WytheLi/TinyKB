@@ -5,6 +5,12 @@ from . import views
 
 app_name = 'user'
 urlpatterns = [
+    path('user/captcha', views.Captcha.as_view(), name='captcha'),
+    path('user/language', views.Language.as_view(), name='language'),
+    path('user/profile', views.User.as_view(schema=None), name='profile_alias'),
+    path('user/test', views.User.as_view(schema=None), name='user_test'),
+    path('user_manage/batch_delete', management_views.DeleteAccounts.as_view(), name='batch_delete'),
+    path('user_manage/password', management_views.TemporaryPassword.as_view(), name='temporary_password'),
     path('user_manage', management_views.Accounts.as_view(), name='accounts'),
     path(
         'user_manage/<int:current_page>/<int:page_size>', management_views.AccountPage.as_view(), name='account_page'

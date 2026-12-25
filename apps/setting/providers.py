@@ -161,7 +161,17 @@ def post(host, path, data, headers, *, local_http=False):
         conn.close()
 
 
-def generate(provider, name, credentials, messages, params=None):
+class ChatDelta(str):
+    """保持纯文本调用约定，允许对话界面单独消费思考片段。"""
+
+    def __new__(cls, content, reasoning_content):
+        """拼接正文时不会把思考过程混入下一轮的上下文。"""
+        value = super().__new__(cls, content)
+        value.reasoning_content = reasoning_content
+        return value
+
+
+def generate(provider, name, credentials, messages, params=None, *, reasoning=False):
     """将各家供应商的流式返回统一转换为增量文本。"""
     headers = {}
     body = {'messages': messages, 'stream': True, **(params or {})}
@@ -182,6 +192,12 @@ def generate(provider, name, credentials, messages, params=None):
     elif provider == endpoints.SPARK:
         yield from spark.generate(name, credentials, messages, params)
         return
+    elif provider == endpoints.TENCENT and credentials.get('api_key'):
+        # 混元视觉模型接受 OpenAI 格式的文本和图片数组，与使用 Secret ID 的 SDK 分开。
+        host = 'api.hunyuan.cloud.tencent.com'
+        path = '/v1/chat/completions'
+        headers = endpoints.bearer(credentials['api_key'])
+        body['model'] = name
     elif provider in (endpoints.BEDROCK, endpoints.TENCENT):
         yield from inference.cloud_chat(provider, name, credentials, messages, params or {})
         return
@@ -212,10 +228,14 @@ def generate(provider, name, credentials, messages, params=None):
                 continue
             choice = choices[0]
             completed = completed or bool(choice.get('finish_reason'))
-            # 深度思考模型的 reasoning_content 不属于最终回答，不能写入对话历史。
-            piece = (choice.get('delta') or {}).get('content')
+            delta = choice.get('delta') or {}
+            piece = delta.get('content') or ''
+            thought = delta.get('reasoning_content') or delta.get('reasoning')
             if piece:
                 emitted = True
+            if reasoning and thought:
+                yield ChatDelta(piece, thought)
+            elif piece:
                 yield piece
         if not emitted:
             raise AppApiException(502, '供应商未返回有效回答，请检查模型配置', 502)
@@ -223,10 +243,23 @@ def generate(provider, name, credentials, messages, params=None):
             raise AppApiException(502, '供应商响应中断，请重试', 502)
 
 
-def chat(model, messages, params=None):
+def chat(model, messages, params=None, *, mcp_servers=None):
     """每轮对话已由 selected_model 校验模型状态，发送时才解密凭据。"""
     values = model_parameters(model, params)
-    yield from generate(model.provider, model.model_name, decrypt(model.credential), messages, values)
+    credentials = decrypt(model.credential)
+    if mcp_servers:
+        from .multimodal import tool_chat
+
+        yield from tool_chat(model, credentials, messages, values, mcp_servers)
+    else:
+        yield from generate(model.provider, model.model_name, credentials, messages, values, reasoning=True)
+
+
+def generate_image(model, prompt, params=None, *, negative_prompt=None):
+    """由模型配置决定生成张数和尺寸，返回可嵌入答案的图片列表。"""
+    from .multimodal import generate_images
+
+    return generate_images(model, decrypt(model.credential), prompt, model_parameters(model, params), negative_prompt)
 
 
 def complete(model, messages, params=None):

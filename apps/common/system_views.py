@@ -28,7 +28,11 @@ class SystemProfile(PublicView):
     def get(self, request):
         """不公开密钥、依赖版本或环境文件。"""
         return StandardResponse(
-            data={'version': settings.TINYKB_VERSION, 'allow_registration': settings.ALLOW_REGISTRATION}
+            data={
+                'version': settings.TINYKB_VERSION,
+                'allow_registration': settings.ALLOW_REGISTRATION,
+                'login_captcha': settings.LOGIN_CAPTCHA,
+            }
         )
 
 

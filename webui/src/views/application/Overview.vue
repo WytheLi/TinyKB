@@ -20,6 +20,8 @@ const limit = ref(100)
 const origins = ref('')
 const showSource = ref(false)
 const showHistory = ref(false)
+const showExec = ref(false)
+const language = ref('')
 const authentication = ref(false)
 const password = ref('')
 const endpoint = location.origin + '/api' + path + '/chat/completions'
@@ -60,6 +62,8 @@ function editPolicy(key?: KeyInfo) {
   origins.value = (key ? key.cross_domain_list : link.value.white_list)?.join('\n') || ''
   showSource.value = !!link.value.show_source
   showHistory.value = link.value.show_history ?? true
+  showExec.value = !!link.value.show_exec
+  language.value = link.value.language ?? ''
   authentication.value = !!link.value.authentication
   password.value = ''
   limit.value = link.value.access_num ?? 100
@@ -78,6 +82,7 @@ function savePolicy() {
     }
     updateLink({
       show_source: showSource.value, show_history: showHistory.value, authentication: authentication.value,
+      show_exec: showExec.value, language: language.value,
       password: authentication.value && password.value || undefined,
       access_num: limit.value, white_active: enabled.value, white_list: sources
     })
@@ -169,6 +174,8 @@ onMounted(() => run(async () => {
     <div class="wk-stack">
       <label><Switch v-model:checked="showSource" /> 显示知识来源</label>
       <label><Switch v-model:checked="showHistory" /> 显示历史对话</label>
+      <label><Switch v-model:checked="showExec" /> 显示执行步骤与耗时</label>
+      <label>对话语言 <Input v-model:value="language" :maxlength="16" placeholder="默认跟随浏览器，例如 zh-CN" /></label>
       <label><Switch v-model:checked="authentication" /> 访问密码</label>
       <InputPassword v-if="authentication" v-model:value="password" autocomplete="new-password" :maxlength="128"
         :placeholder="link?.authentication ? '留空保留原密码' : '请设置 4 至 128 位访问密码'" />

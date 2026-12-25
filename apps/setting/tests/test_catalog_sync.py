@@ -208,10 +208,10 @@ class CatalogSyncTests(SettingsCase):
         """规划中的服务没有调用适配器，停用现有服务会同时关闭列表、保存和同步。"""
         ModelProvider.objects.filter(pk=providers.AZURE).update(name='我的 Azure')
         ModelProvider.objects.exclude(pk=providers.AZURE).update(is_active=False)
-        ModelProvider.objects.filter(pk='model_anthropic_provider').update(is_active=True)
+        ModelProvider.objects.create(code='model_future_provider', name='未适配', is_active=True)
         listed = self.client.get('/api/provider').json()['data']
         self.assertEqual(listed, [{'provider': providers.AZURE, 'name': '我的 Azure', 'icon': ''}])
-        for code in (providers.WENXIN, 'model_anthropic_provider'):
+        for code in (providers.WENXIN, 'model_future_provider'):
             query = {**self.query, 'provider': code}
             self.assertEqual(self.client.get('/api/provider/model_list', query).status_code, 400)
             payload = {**query, 'name': '拒绝创建', 'model_name': 'ernie-5.1', 'credential': {'api_key': 'test'}}

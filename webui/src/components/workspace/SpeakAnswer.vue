@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Button, message } from 'ant-design-vue'
 import { SoundOutlined, StopOutlined } from '@ant-design/icons-vue'
 import { applicationFile } from '@/api/application'
 import { ApiError } from '@/request'
 
-const props = defineProps<{ appId: string; token?: string; text: string; mode?: 'TTS' | 'BROWSER' }>()
+const props = defineProps<{ appId: string; token?: string; text: string; mode?: 'TTS' | 'BROWSER'; autoplay?: boolean; language?: string }>()
 const playing = ref(false)
 let controller: AbortController | undefined
 let audio: HTMLAudioElement | undefined
@@ -37,6 +37,7 @@ async function play() {
   try {
     if (props.mode !== 'TTS') {
       speech = new SpeechSynthesisUtterance(props.text)
+      if (props.language) speech.lang = props.language
       speech.onend = speech.onerror = stop
       window.speechSynthesis.speak(speech)
       return
@@ -52,6 +53,7 @@ async function play() {
     stop()
   }
 }
+onMounted(() => { if (props.autoplay) void play() })
 onBeforeUnmount(stop)
 </script>
 

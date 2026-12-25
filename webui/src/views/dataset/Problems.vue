@@ -3,7 +3,7 @@ import { computed, reactive, ref, watch } from 'vue'
 import { Button, Card, Drawer, Empty, Input, InputSearch, Modal, Space, Spin, Table, Textarea, message } from 'ant-design-vue'
 import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue'
 import { useRoute } from 'vue-router'
-import { questions, relate, downloadText, type Problem, type Segment } from '@/api/datasets'
+import { getDataset, questions, relate, downloadText, type Problem, type Segment } from '@/api/datasets'
 import { api } from '@/api/workspace'
 import ParagraphDialog from '@/components/workspace/ParagraphDialog.vue'
 import RelateDialog from './RelateDialog.vue'
@@ -15,6 +15,7 @@ const rows = ref<Problem[]>([])
 const query = ref('')
 const applied = ref('')
 const draft = ref('')
+const canManage = ref(true)
 const quick = ref('')
 const content = ref('')
 const selected = ref<string[]>([])
@@ -60,7 +61,10 @@ function search() {
   applied.value = query.value.trim()
   void load(1)
 }
-watch(dataset, () => {
+watch(dataset, id => {
+  void getDataset(id).then(row => {
+    if (id === dataset.value) canManage.value = row.can_manage !== false
+  }).catch(() => {})
   query.value = ''
   quick.value = ''
   detail.value = false
@@ -180,11 +184,11 @@ async function exportQuestions() {
   <section class="wk-panel">
     <div class="wk-toolbar tools">
       <h2>问题</h2>
-      <Button type="primary" @click="creating = true">创建问题</Button>
+      <Button v-if="canManage" type="primary" @click="creating = true">创建问题</Button>
       <Button v-if="selected.length" type="link" @click="selected = []">取消选择（{{ selected.length }}）</Button>
-      <Button v-if="selected.length" @click="relation?.openBatch(selected)">批量关联分段</Button>
+      <Button v-if="canManage && selected.length" @click="relation?.openBatch(selected)">批量关联分段</Button>
       <Button v-if="selected.length" @click="exportQuestions">导出问题</Button>
-      <Button danger :disabled="!selected.length" @click="remove()">批量删除</Button>
+      <Button v-if="canManage" danger :disabled="!selected.length" @click="remove()">批量删除</Button>
       <InputSearch v-model:value="query" placeholder="搜索问题内容" allow-clear style="max-width: 250px" @search="search" />
     </div>
     <Table row-key="id" :columns="columns" :pagination="pagination" :data-source="rows" :loading="busy"
@@ -195,12 +199,12 @@ async function exportQuestions() {
         <template v-else-if="column.key === 'time' || column.key === 'updated'">
           {{ new Date(text).toLocaleString('zh-CN', { hour12: false }) }}
         </template>
-        <Space v-else-if="column.key === 'action'" size="small">
+        <Space v-else-if="canManage && column.key === 'action'" size="small">
           <Button size="small" type="link" @click="show(record as Problem, true)">关联分段</Button>
           <Button size="small" type="link" danger @click="remove(record as Problem)">删除</Button>
         </Space>
       </template>
-      <template #footer>
+      <template v-if="canManage" #footer>
         <Space>
           <Input v-model:value="quick" :maxlength="256" placeholder="快速创建问题" @press-enter="create(quick)" />
           <Button type="link" :loading="saving" :disabled="!quick.trim()" @click="create(quick)">添加</Button>
@@ -213,8 +217,8 @@ async function exportQuestions() {
       <Textarea v-model:value="draft" :rows="9" placeholder="请输入问题，每行一个" />
     </Modal>
     <Drawer v-model:open="detail" title="问题详情" width="min(620px, 95vw)">
-      <Textarea v-model:value="content" :maxlength="256" :rows="3" />
-      <div class="tools">
+      <Textarea v-model:value="content" :readonly="!canManage" :maxlength="256" :rows="3" />
+      <div v-if="canManage" class="tools">
         <Button type="primary" :disabled="!content.trim() || current?.content === content.trim()" :loading="saving" @click="save">
           保存问题
         </Button>
@@ -224,9 +228,9 @@ async function exportQuestions() {
       <Spin :spinning="linking">
         <Empty v-if="!linked.length" description="暂未关联分段" />
         <Card v-for="item in linked" :key="item.id" size="small" class="segment"
-          :title="item.document_name" hoverable @click="editor?.open(item)">
+          :title="item.document_name" :hoverable="canManage" @click="canManage && editor?.open(item)">
           <template #extra>
-            <Button type="link" size="small" @click.stop="unlink(item)">取消关联</Button>
+            <Button v-if="canManage" type="link" size="small" @click.stop="unlink(item)">取消关联</Button>
           </template>
           <strong>{{ item.title }}</strong>
           <div class="question">{{ item.content }}</div>

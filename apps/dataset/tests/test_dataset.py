@@ -307,11 +307,14 @@ class DatasetTests(APITestCase):
         grant = TeamMemberPermission.objects.create(
             auth_target_type='DATASET', member=member, target=self.dataset.pk, use=True
         )
-        self.assertEqual(len(self.data(visitor.get(ROOT))), 1)
+        listed = self.data(visitor.get(ROOT))
+        self.assertEqual(len(listed), 1)
+        self.assertFalse(listed[0]['can_manage'])
         self.assertEqual(self.data(visitor.get(self.url))['application_id_list'], [])
         self.assertEqual(visitor.post(self.docs, {'name': '不可新增'}).status_code, 403)
         grant.manage = True
         grant.save()
+        self.assertTrue(self.data(visitor.get(self.url))['can_manage'])
         self.data(visitor.put(self.url, {'application_id_list': [str(private.pk)]}, format='json'))
         self.assertEqual(self.dataset.applications.count(), 2)
         self.data(self.client.delete(self.url))

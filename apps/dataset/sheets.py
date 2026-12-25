@@ -5,6 +5,7 @@ import re
 from io import BytesIO
 from io import StringIO
 from pathlib import Path
+from zipfile import ZIP_DEFLATED
 from zipfile import BadZipFile
 from zipfile import ZipFile
 
@@ -24,6 +25,7 @@ from rest_framework.exceptions import ValidationError
 
 from core.serializers import validated
 
+from . import archives
 from .formats import decode_text
 from .images import image_record
 from .models import Image
@@ -155,6 +157,23 @@ def qa_row(headers, row):
 
 
 def parse_uploads(uploads, user, *, qa):
+    """每个工作表作为一篇文档，原始文件只保存一份。"""
+
+    def parse(file):
+        """表格解析、问题校验和图片识别共用旧版导入流程。"""
+        return parse_sheets([file], user, qa=qa)
+
+    result = []
+    for upload in uploads:
+        rows = archives.unpack(upload, user, parse, sheets_only=True)
+        source = archives.store_source(upload, user)
+        for row in rows:
+            row['source_file_id'] = source
+        result.extend(rows)
+    return result
+
+
+def parse_sheets(uploads, user, *, qa):
     """问答模板按问题列建立关联，普通表格按表头把每一行展开为独立分段。"""
     items = []
     images = []
@@ -241,10 +260,11 @@ def template(qa, format_type):
     return as_excel(workbook, name)
 
 
-def export_documents(documents, name):
+def export_documents(documents, name, *, zipped=False):
     """一篇文档对应一个工作表，预加载问题避免逐段查询，重复文档名由 Excel 自动编号。"""
     workbook = Workbook()
     workbook.remove(workbook.active)
+    image_ids = set()
     for document in documents.prefetch_related('paragraphs__problems').iterator(chunk_size=50):
         title = re.sub(r'[\\/*?:\[\]]', '_', document.name).strip('\' ')[:27] or '文档'
         sheet = workbook.create_sheet(title)
@@ -261,6 +281,8 @@ def export_documents(documents, name):
             [*QA_HEADERS, *[f'正文续列{i + 1}' for i in range(count)], *[f'提问续列{i + 1}' for i in range(extra)]],
         )
         for heading, content, questions in entries:
+            if zipped:
+                image_ids.update(archives.LOCAL_IMAGE.findall(content))
             append_row(
                 sheet,
                 [
@@ -273,4 +295,12 @@ def export_documents(documents, name):
             )
     if not workbook.worksheets:
         append_row(workbook.create_sheet('空知识库'), QA_HEADERS)
-    return as_excel(workbook, name)
+    if not zipped:
+        return as_excel(workbook, name)
+    # 与问答 ZIP 导入使用同一路径。只打包正文引用的公开插图，不包含上传原件或外部链接。
+    output = BytesIO()
+    with ZipFile(output, 'w', compression=ZIP_DEFLATED) as archive:
+        archive.writestr('knowledge.xlsx', as_excel(workbook, name).content)
+        for item in Image.objects.filter(pk__in=image_ids).only('image').iterator(chunk_size=10):
+            archive.writestr(f'api/file/{item.pk}', bytes(item.image))
+    return attachment(output.getvalue(), name + '.zip', 'application/zip')

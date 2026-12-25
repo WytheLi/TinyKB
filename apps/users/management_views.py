@@ -1,5 +1,7 @@
 """用户管理与临时密码首次登录流程。"""
 
+import secrets
+
 from django.db import transaction
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
@@ -113,6 +115,44 @@ class ResetAccountPassword(APIView):
         serializer.is_valid(raise_exception=True)
         serializer.save()
         return StandardResponse(data=True)
+
+
+class AccountSelection(serializers.Serializer):
+    """批量删除只接受明确且有限的账户集合。"""
+
+    ids = serializers.ListField(
+        child=serializers.IntegerField(min_value=1, max_value=2**63 - 1), allow_empty=False, max_length=500
+    )
+
+
+class DeleteAccounts(APIView):
+    """批量移除普通用户，保护规则与单项删除保持一致。"""
+
+    permission_classes = [AdministratorPermission]
+
+    @extend_schema(tags=['用户管理'], request=AccountSelection, responses=ACTION_RESPONSES)
+    @transaction.atomic
+    def post(self, request):
+        """锁定所有账户后统一校验，遇到受保护账号或错误 ID 整批撤回。"""
+        ids = validated(AccountSelection, request.data)['ids']
+        users = list(User.objects.filter(pk__in=ids).order_by('pk').select_for_update().prefetch_related('groups'))
+        if len(users) != len(ids):
+            raise serializers.ValidationError('账户不存在或重复选择')
+        for user in users:
+            protect_administrator(user)
+        User.objects.filter(pk__in=ids).delete()
+        return StandardResponse(data=True)
+
+
+class TemporaryPassword(APIView):
+    """生成单次使用的随机初始密码。"""
+
+    permission_classes = [AdministratorPermission]
+
+    @extend_schema(tags=['用户管理'], responses=StandardResponseSerializer)
+    def get(self, request):
+        """每次独立生成，只有保存账户后才生效。"""
+        return StandardResponse(data={'password': secrets.token_urlsafe(15)})
 
 
 class InitialPassword(APIView):

@@ -73,6 +73,7 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    'apps.common.audit.audit_operations',
     'core.middleware.exceptions.AppExceptionMiddleware',
 ]
 
@@ -131,6 +132,9 @@ MODEL_LOCAL_PATHS = env.json('MODEL_LOCAL_PATHS', default={})
 # 未配置独立沙箱时只允许受限的纯数据函数。
 FUNCTION_SANDBOX_URL = env('FUNCTION_SANDBOX_URL', default='')
 FUNCTION_SANDBOX_TOKEN = env('FUNCTION_SANDBOX_TOKEN', default='')
+MCP_SERVERS = env.json('MCP_SERVERS', default={})
+LOGIN_CAPTCHA = env.bool('LOGIN_CAPTCHA', default=True)
+DATA_UPLOAD_MAX_NUMBER_FILES = env.int('DATA_UPLOAD_MAX_NUMBER_FILES', default=1000)
 # 限制单次同步抓取数量，避免指向大型站点时耗尽工作进程。
 WEB_SYNC_MAX_PAGES = max(1, min(100, env.int('WEB_SYNC_MAX_PAGES', default=20)))
 
@@ -221,6 +225,10 @@ CELERY_TASK_IGNORE_RESULT = True
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULE = {
+    'cleanup-document-sources': {
+        'task': 'apps.dataset.tasks.cleanup_sources',
+        'schedule': crontab(hour=3, minute=45),
+    },
     'clean-application-history': {
         'task': 'apps.application.tasks.clean_application_history',
         'schedule': crontab(hour=3, minute=15),

@@ -11,6 +11,7 @@ import type { ImportedDocument, Preview, PreviewParagraph } from '@/api/datasets
 const route = useRoute()
 const router = useRouter()
 const creating = route.params.type === 'create'
+const folderId = creating && typeof route.query.folder === 'string' ? route.query.folder : undefined
 const id = ref(creating ? '' : String(route.query.id || ''))
 const step = ref(0)
 const busy = ref(false)
@@ -26,6 +27,7 @@ function resetFiles() {
   files.value = []
   previews.value = []
 }
+const limits = reactive({ count: 50, size: 100 })
 const info = reactive({ name: '', desc: '', url: '', selector: '' })
 const files = ref<UploadFile[]>([])
 const previews = ref<Preview[]>([])
@@ -75,7 +77,12 @@ const steps = computed(() => [
 const destination = computed(() => id.value ? '/dataset/' + id.value + '/document' : '/dataset')
 onMounted(async () => {
   if (!creating && !id.value) { await router.replace('/dataset'); return }
-  try { options.value = await api.patterns() } catch { return }
+  try {
+    const [patterns, dataset] = await Promise.all([api.patterns(), id.value ? api.getDataset(id.value) : undefined])
+    options.value = patterns
+    limits.count = dataset?.file_count_limit ?? 50
+    limits.size = dataset?.file_size_limit ?? 100
+  } catch { return }
 })
 
 /** 先预览再入库，预览编辑不会重新请求原始文件。 */
@@ -87,10 +94,10 @@ async function preview() {
     step.value = 1
     return
   }
-  if (files.value.length > 50) return message.warning('每次最多上传 50 个文件')
-  if (files.value.some(item => (item.size || 0) > 100 * 1024 * 1024)) return message.warning('单个文件最多 100 MB')
+  if (files.value.length > limits.count) return message.warning(`每次最多上传 ${limits.count} 个文件`)
+  if (files.value.some(item => (item.size || 0) > limits.size * 1024 * 1024)) return message.warning(`单个文件最多 ${limits.size} MB`)
   if (tabular.value) {
-    if (files.value.some(item => !/\.(csv|xlsx?)$/i.test(item.name))) return message.warning('请选择 CSV、XLS 或 XLSX 表格')
+    if (files.value.some(item => !/\.(csv|xlsx?|zip)$/i.test(item.name))) return message.warning('请选择 CSV、XLS、XLSX 或 ZIP 文件')
     step.value = 1
     return
   }
@@ -102,7 +109,7 @@ async function preview() {
   }
   busy.value = true
   try {
-    previews.value = await api.split(form)
+    previews.value = await api.split(form, id.value)
     active.value = 0
     page.value = 1
     step.value = 1
@@ -134,12 +141,13 @@ async function save() {
       const model = embedding.value || undefined
       const body = uploadBody()
       body.append('name', info.name)
+      if (folderId) body.append('folder_id', folderId)
       body.append('desc', info.desc)
       if (model) body.append('embedding_mode_id', model)
       const result = web.value
-        ? await api.createWeb({ ...info, embedding_mode_id: model })
+        ? await api.createWeb({ ...info, embedding_mode_id: model, folder_id: folderId })
         : tabular.value ? await api.createQA(body)
-          : await api.create(info.name, info.desc, previews.value, titleAsProblem.value, model)
+          : await api.create(info.name, info.desc, previews.value, titleAsProblem.value, model, folderId)
       id.value = result.id
       summary.value = result.document_list || []
     } else {
@@ -187,11 +195,12 @@ async function save() {
           </div>
         </FormItem>
         <FormItem v-if="!web" label="本地文档">
-          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple :accept="tabular ? '.csv,.xls,.xlsx' : '.md,.txt,.markdown,.csv,.html,.htm,.log,.docx,.pdf'">
+          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple :accept="tabular ? '.csv,.xls,.xlsx,.zip' : '.md,.txt,.markdown,.csv,.xls,.xlsx,.html,.htm,.log,.docx,.pdf,.zip'">
             <p class="ant-upload-drag-icon"><InboxOutlined /></p>
             <p>拖入文件或点击选择文档</p>
-            <p v-if="tabular" class="wk-muted">支持 CSV、XLS 和 XLSX，每个工作表导入为一篇文档。</p>
-            <p v-else class="wk-muted">支持 TXT、Markdown、CSV、LOG、HTML、DOCX 和 PDF，每次最多 50 个文件，每个文件最多 100 MB{{ creating ? '，也可以先创建空数据集' : '' }}</p>
+            <p v-if="tabular" class="wk-muted">支持 CSV、XLS、XLSX 和表格 ZIP，每个工作表导入为一篇文档。</p>
+            <p v-else class="wk-muted">支持 TXT、Markdown、表格、LOG、HTML、DOCX、PDF 和 ZIP。</p>
+            <p class="wk-muted">每次最多 {{ limits.count }} 个文件，每个文件最多 {{ limits.size }} MB{{ creating ? '，也可以先创建空数据集' : '' }}</p>
           </UploadDragger>
         </FormItem>
         <Button type="primary" :loading="busy" html-type="submit">下一步</Button>

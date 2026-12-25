@@ -2,14 +2,18 @@
 import { ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { DownOutlined, LockOutlined, LogoutOutlined } from '@ant-design/icons-vue'
-import { Avatar, Dropdown, Layout, LayoutContent, LayoutHeader, Menu, MenuItem, Modal } from 'ant-design-vue'
+import { Avatar, Dropdown, Layout, LayoutContent, LayoutHeader, Menu, MenuItem, SubMenu, Modal } from 'ant-design-vue'
 import WorkspaceNav from '@/components/workspace/WorkspaceNav.vue'
 import '@/workspace.css'
 import AccountForm from '@/components/AccountForm.vue'
 import { sections } from '@/router'
 import { reportAccountError } from '@/accountError'
 import { useUserStore } from '@/stores/user'
+import { api } from '@/api/workspace'
 import { systemProfile } from '@/api/user'
+import { useWorkspaceLabels } from '@/workspaceLabels'
+
+const labelOf = useWorkspaceLabels()
 
 const route = useRoute()
 const router = useRouter()
@@ -17,11 +21,20 @@ const session = useUserStore()
 const passwordOpen = ref(false)
 const loggingOut = ref(false)
 
+const languages = { 'zh-CN': '简体中文', 'zh-Hant': '繁體中文', 'en-US': 'English' }
+/** 个人偏好由服务端保存，组件语言随当前账号切换。 */
+async function changeLanguage(language: string) {
+  try {
+    await api('/user/language', 'POST', { language })
+    if (session.user) session.user.language = language
+  } catch { return }
+}
+
 /** 打开时读取部署版本，前端包可以在不同环境共用。 */
 async function about() {
   try {
     const profile = await systemProfile()
-    Modal.info({ title: '关于 TinyKB', content: '当前版本 ' + profile.version, okText: '关闭' })
+    Modal.info({ title: labelOf('关于 TinyKB'), content: labelOf('当前版本') + ' ' + profile.version, okText: labelOf('关闭') })
   } catch (error) { reportAccountError(error) }
 }
 
@@ -47,7 +60,7 @@ async function logout() {
       <Menu class="navigation" mode="horizontal" :selected-keys="[String(route.meta.menu || route.name)]">
         <MenuItem v-for="section in sections" :key="section.name">
           <template #icon><component :is="section.icon" /></template>
-          <RouterLink :to="{ name: section.name }">{{ section.title }}</RouterLink>
+          <RouterLink :to="{ name: section.name }">{{ labelOf(section.name === 'functionLib' ? '工具库' : section.title) }}</RouterLink>
         </MenuItem>
       </Menu>
       <Dropdown :trigger="['click']" placement="bottomRight">
@@ -58,14 +71,19 @@ async function logout() {
         </button>
         <template #overlay>
           <Menu>
+            <SubMenu key="language" title="语言 / Language">
+              <MenuItem v-for="(label, value) in languages" :key="value" @click="changeLanguage(value)">
+                {{ label }} {{ value === (session.user?.language || 'zh-CN') ? '✓' : '' }}
+              </MenuItem>
+            </SubMenu>
             <MenuItem key="password" @click="passwordOpen = true">
               <template #icon><LockOutlined /></template>
-              修改密码
+              {{ labelOf('修改密码') }}
             </MenuItem>
-            <MenuItem key="about" @click="about">关于 TinyKB</MenuItem>
+            <MenuItem key="about" @click="about">{{ labelOf('关于 TinyKB') }}</MenuItem>
             <MenuItem key="logout" :disabled="loggingOut" @click="logout">
               <template #icon><LogoutOutlined /></template>
-              退出
+              {{ labelOf('退出') }}
             </MenuItem>
           </Menu>
         </template>
@@ -76,15 +94,15 @@ async function logout() {
       <RouterView v-if="route.name !== 'home'" :key="route.fullPath" />
       <div v-else class="welcome">
         <img src="@/assets/tinykb.svg" alt="" />
-        <h1>欢迎使用 TinyKB</h1>
+        <h1>{{ labelOf('欢迎使用 TinyKB') }}</h1>
         <div class="wk-toolbar">
-          <RouterLink to="/application">查看应用 →</RouterLink>
-          <RouterLink to="/dataset">管理知识库 →</RouterLink>
+          <RouterLink to="/application">{{ labelOf('查看应用') }} →</RouterLink>
+          <RouterLink to="/dataset">{{ labelOf('管理知识库') }} →</RouterLink>
         </div>
       </div>
     </LayoutContent>
     <!-- 关闭即销毁输入内容，下次打开重新从当前用户读取邮箱。 -->
-    <Modal v-model:open="passwordOpen" title="修改密码" :footer="null" :width="460" destroy-on-close>
+    <Modal v-model:open="passwordOpen" :title="labelOf('修改密码')" :footer="null" :width="460" destroy-on-close>
       <AccountForm mode="current" />
     </Modal>
   </Layout>

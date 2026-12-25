@@ -6,6 +6,7 @@ import { CopyOutlined, DislikeOutlined, LikeOutlined } from '@ant-design/icons-v
 import { api, mergePage, type Page } from '@/api/workspace'
 import { applicationFile, copyText, useJob, type Application, type Resource, type ChatRecord, type Paragraph } from '@/api/application'
 import Answer from '@/components/workspace/Answer.vue'
+import ChatFiles from '@/components/workspace/ChatFiles.vue'
 import SourceList from '@/components/workspace/SourceList.vue'
 import ExecutionDetail from '@/components/workspace/ExecutionDetail.vue'
 import { InputNumber, RadioButton, RadioGroup, RangePicker } from 'ant-design-vue'
@@ -140,6 +141,28 @@ function remove(id: string) {
   })
 }
 
+const batch = ref(false)
+
+/** 选中的会话由服务端统一校验归属、批量建立分段和关联问题。 */
+function addToKnowledge(save = false) {
+  void run(async () => {
+    if (save) {
+      const count = await api<number>(path + '/add_knowledge', 'POST', {
+        knowledge_id: dataset.value, document_id: documentId.value, chat_ids: selectedIds.value
+      })
+      batch.value = false
+      selectedIds.value = []
+      message.success('已添加 ' + count + ' 条问答')
+      await load(page.value)
+    } else {
+      datasets.value = await api<Resource[]>('/dataset')
+      dataset.value = documentId.value = undefined
+      documents.value = []
+      batch.value = true
+    }
+  })
+}
+
 const editing = ref(false)
 const selected = ref<ChatRecord>()
 const existing = ref<Paragraph>()
@@ -214,6 +237,7 @@ onMounted(() => run(() => load()))
         <RangePicker v-model:value="range" value-format="YYYY-MM-DD" :disabled="busy" @change="run(() => load())" />
         <InputSearch v-model:value="keyword" allow-clear :disabled="busy" placeholder="搜索摘要" style="width:220px" @search="run(() => load())" />
         <Button @click="filterOpen = !filterOpen">反馈筛选</Button>
+        <Button v-if="selectedIds.length" :disabled="busy" @click="addToKnowledge()">添加到知识库</Button>
         <Button :loading="busy" @click="download">{{ selectedIds.length ? '导出选中 (' + selectedIds.length + ')' : '导出日志' }}</Button>
         <Button :disabled="busy" @click="configureRetention()">自动清理</Button>
       </div>
@@ -257,6 +281,8 @@ onMounted(() => run(() => load()))
       <article v-for="row in records" :key="row.id">
         <h3 class="wk-text">{{ row.problem_text }}</h3>
         <p v-if="row.padding_problem_text" class="wk-muted">优化后问题　{{ row.padding_problem_text }}</p>
+        <ChatFiles v-if="row.attachments?.length" :files="row.attachments" />
+        <details v-if="row.reasoning_content"><summary>思考过程</summary><p class="wk-text">{{ row.reasoning_content }}</p></details>
         <Answer :text="row.answer_text" />
         <div class="wk-toolbar">
           <SourceList v-if="row.paragraph_list?.length" :record="row" />
@@ -272,6 +298,14 @@ onMounted(() => run(() => load()))
       <Button v-if="records.length < count" block @click="show(active, true)">加载更多</Button>
     </Spin>
   </Drawer>
+  <Modal v-model:open="batch" title="添加选中会话到知识库" :confirm-loading="busy"
+    :ok-button-props="{ disabled: !documentId }" @ok="addToKnowledge(true)">
+    <div class="wk-stack">
+      <span>将 {{ selectedIds.length }} 个会话的全部问答添加为独立分段。</span>
+      <Select v-model:value="dataset" :disabled="busy" placeholder="选择知识库" :options="datasets.map(row => ({ label: row.name, value: row.id }))" @change="loadDocuments" />
+      <Select v-model:value="documentId" :disabled="busy || !dataset" placeholder="保存至文档" :options="documents.map(row => ({ label: row.name, value: row.id }))" />
+    </div>
+  </Modal>
   <Modal v-model:open="editing" :title="existing ? '修改标注' : '修改内容'" :footer="null">
     <div class="wk-stack">
       <p class="wk-text">关联问题　{{ selected?.problem_text }}</p>

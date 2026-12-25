@@ -21,7 +21,7 @@ class ProviderInitTests(TestCase):
         output = StringIO()
         call_command('init_model_providers', stdout=output)
         self.assertIn('供应商初始化完成', output.getvalue())
-        self.assertEqual(ModelProvider.objects.count(), 18)
+        self.assertEqual(ModelProvider.objects.count(), 21)
         self.assertEqual(
             set(providers.active_providers().values_list('code', flat=True)), set(providers.ADAPTER_FIELDS)
         )
@@ -40,7 +40,7 @@ class ProviderInitTests(TestCase):
         before = ModelProvider.objects.values().get(pk=provider.pk)
         call_command('init_model_providers', verbosity=0)
         call_command('init_model_providers', verbosity=0)
-        self.assertEqual(ModelProvider.objects.count(), 18)
+        self.assertEqual(ModelProvider.objects.count(), 21)
         self.assertEqual(ModelProvider.objects.values().get(pk=provider.pk), before)
 
     def test_enable_adapted_provider_on_existing_database(self):
@@ -58,5 +58,5 @@ class ProviderInitTests(TestCase):
     def test_unsupported_provider_leaves_database_unchanged(self):
         """启用未适配的供应商时，整条命令在写入前失败。"""
         with self.assertRaisesMessage(CommandError, '可启用的供应商'):
-            call_command('init_model_providers', '--enable', 'model_anthropic_provider')
+            call_command('init_model_providers', '--enable', 'model_unknown_provider')
         self.assertFalse(ModelProvider.objects.exists())

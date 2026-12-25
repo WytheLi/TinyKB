@@ -16,7 +16,7 @@ const owner = ref<number>()
 const visibility = ref<string>()
 const purpose = ref<string>()
 const providerFilter = ref<string>()
-const kinds: Record<string, string> = { LLM: '大语言模型', EMBEDDING: '向量模型', RERANKER: '重排模型', TTS: '语音合成', STT: '语音识别' }
+const kinds: Record<string, string> = { LLM: '大语言模型', EMBEDDING: '向量模型', RERANKER: '重排模型', TTS: '语音合成', STT: '语音识别', IMAGE: '视觉模型', TTI: '图像生成' }
 const levels = [{ label: '私有', value: 'PRIVATE' }, { label: '公开', value: 'PUBLIC' }]
 const owners = computed(() => [...new Map(models.value.filter(m => m.user_id).map(m =>
   [m.user_id, { label: m.username, value: m.user_id }])).values()])
@@ -265,10 +265,12 @@ async function submitParameters(reset = false) {
           </template>
           <Alert v-else-if="model.status === 'ERROR'" type="error" show-icon
             :message="model.meta?.message || '下载中断，请检查配置后重试。'" />
+          <Button v-if="!owned(model) && model.can_manage && ['LLM','IMAGE','TTI','TTS'].includes(model.model_type)" type="link"
+            @click="openParameters(model)">管理参数</Button>
           <template v-if="owned(model)" #actions>
             <Button v-if="model.status === 'DOWNLOAD' || model.status === 'PAUSE_DOWNLOAD'" type="link" :disabled="saving"
               @click="changeDownload(model)">{{ model.status === 'DOWNLOAD' ? '暂停下载' : '继续下载' }}</Button>
-            <Button v-else-if="['LLM', 'TTS'].includes(model.model_type)" type="link" @click="openParameters(model)">参数</Button>
+            <Button v-else-if="['LLM', 'TTS', 'IMAGE', 'TTI'].includes(model.model_type)" type="link" @click="openParameters(model)">参数</Button>
             <Button type="link" :disabled="model.status === 'DOWNLOAD'" @click="openForm(model.provider, model)">
               {{ model.status === 'ERROR' ? '编辑并重试' : '编辑' }}
             </Button>
@@ -317,7 +319,7 @@ async function submitParameters(reset = false) {
           <FormItem label="启用模型"><Switch v-model:checked="draft.is_active" /></FormItem>
           <p v-if="draft.provider === ollama" class="wk-muted">使用管理员配置的 Ollama 服务。尚未安装的模型将在保存后下载，下载完成即可使用。</p>
           <p v-else-if="draft.provider === 'model_local_provider'" class="wk-muted">从服务端已登记目录加载权重，无需填写 API Key。</p>
-          <p v-else-if="!['STT', 'TTS'].includes(draft.model_type)" class="wk-muted">保存新的连接配置时，服务器默认向供应商发送简短测试消息，可能产生少量费用。</p>
+          <p v-else-if="['LLM','EMBEDDING','RERANKER'].includes(draft.model_type)" class="wk-muted">保存新的连接配置时，服务器默认向供应商发送简短测试消息，可能产生少量费用。</p>
           <div class="operations">
             <Button :disabled="saving" @click="close">取消</Button>
             <Button html-type="submit" type="primary" :loading="saving" :disabled="loading || !ready">保存</Button>

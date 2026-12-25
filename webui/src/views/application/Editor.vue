@@ -7,6 +7,8 @@ import { defaultPrompt, defaultRetrieval, useJob, type Application, type AppInpu
 import { modelChoices, type ModelChoice } from '@/api/application'
 import ModelParameters from './ModelParameters.vue'
 import SpeechOptions from './SpeechOptions.vue'
+import FileOptions from './FileOptions.vue'
+import SimpleVersions from './SimpleVersions.vue'
 import { api } from '@/api/workspace'
 import ChatPanel from '@/components/workspace/ChatPanel.vue'
 import RetrievalDialog from './RetrievalDialog.vue'
@@ -38,11 +40,11 @@ const selectedRows = computed(() => datasets.value.filter(row => form.dataset_id
 /** 编辑已有应用时仅展示当前用户和应用所有者均可使用的知识库。 */
 async function loadSources() {
   const path = id ? '/application/' + id + '/list_dataset' : '/dataset'
-  const [available, options] = await Promise.all([
-    api<Resource[]>(path), modelChoices(id, 'LLM')
+  const [available, options, imageModels] = await Promise.all([
+    api<Resource[]>(path), modelChoices(id, 'LLM'), modelChoices(id, 'IMAGE')
   ])
   datasets.value = available
-  modelOptions.value = options
+  modelOptions.value = [...options, ...imageModels]
 }
 
 /** 不把只读的所有者、创建时间等详情字段回写。 */
@@ -59,6 +61,10 @@ function initialize() {
       form.model_setting = { ...form.model_setting, ...app.model_setting }
       form.model_params_setting = app.model_params_setting ?? {}
       form.problem_optimization_prompt = app.problem_optimization_prompt || form.problem_optimization_prompt
+      form.file_upload_enable = app.file_upload_enable ?? false
+      form.file_upload_setting = app.file_upload_setting ?? {}
+      form.tts_autoplay = app.tts_autoplay ?? false
+      form.stt_autosend = app.stt_autosend ?? false
       form.tts_model_enable = app.tts_model_enable ?? false
       form.stt_model_enable = app.stt_model_enable ?? false
       form.tts_type = app.tts_type || 'BROWSER'
@@ -102,6 +108,7 @@ onMounted(initialize)
 <template>
   <div class="wk-between">
     <h1>{{ id ? '应用设置' : '创建应用' }}</h1>
+    <SimpleVersions v-if="id && ready" :id="id" @restore="Object.assign(form, $event)" />
     <Button v-if="!ready && !busy" @click="initialize">重新加载</Button>
   </div>
   <Spin :spinning="busy && !ready">
@@ -145,6 +152,16 @@ onMounted(initialize)
           <Switch v-model:checked="form.problem_optimization" /> 由模型结合上下文补全问题后检索
           <Textarea v-if="form.problem_optimization" v-model:value="form.problem_optimization_prompt" :rows="3" placeholder="请输入问题优化提示词" />
         </FormItem>
+        <FormItem label="思考过程">
+          <div class="wk-toolbar">
+            <Switch v-model:checked="form.model_setting.reasoning_content_enable" aria-label="展示思考过程" />
+            <span>展示思考过程</span>
+          </div>
+          <div v-if="form.model_setting.reasoning_content_enable" class="wk-toolbar" style="margin-top: 8px">
+            <Input v-model:value="form.model_setting.reasoning_content_start" placeholder="开始标记 <think>" :maxlength="64" style="width:45%" />
+            <Input v-model:value="form.model_setting.reasoning_content_end" placeholder="结束标记 </think>" :maxlength="64" style="width:45%" />
+          </div>
+        </FormItem>
         <FormItem label="关联知识库">
           <div class="wk-toolbar">
             <Tag v-for="row in selectedRows" :key="row.id" closable color="cyan"
@@ -156,9 +173,10 @@ onMounted(initialize)
           </div>
         </FormItem>
         <FormItem label="开场白">
-          <Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="4096" :rows="4" />
+          <Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="40960" :rows="4" />
           <small class="wk-muted">支持 Markdown。以「- 」开头的一行会成为可点击的提问。</small>
         </FormItem>
+        <FileOptions :config="form" />
         <SpeechOptions :settings="form" :app-id="id" />
         <FormItem label="示例">
           <div class="wk-stack">

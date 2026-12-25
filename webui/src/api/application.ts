@@ -7,20 +7,31 @@ import type { Flow } from '@/views/application/workflow'
 import type { ModelInfo } from './settings'
 
 export type ParametersMap = Record<string, string | number | boolean | null>
+export type FieldValue = string | string[] | boolean
+export interface ChatFile {
+  id: string; name: string; type: 'image' | 'audio' | 'video' | 'document' | 'other'
+  content_type: string; size: number; url: string; generated?: boolean
+}
+export interface ChatForm {
+  node_id: string; runtime_node_id?: string; form_field_list: InputField[]; form_data: Record<string, FieldValue>
+}
+export type FormSubmission = Pick<ChatForm, 'node_id' | 'runtime_node_id'> & { node_data: Record<string, FieldValue> }
 export interface InputField {
-  field: string; label: string; input_type?: 'TextInput' | 'SingleSelect' | 'DatePicker'
-  default_value?: string; required: boolean; attrs?: Record<string, unknown>
+  field: string; label: string; input_type?: 'TextInput' | 'SingleSelect' | 'DatePicker' | 'MultiSelect' | 'PasswordInput' | 'SwitchInput' | 'RadioCard'
+  default_value?: FieldValue; required: boolean; attrs?: Record<string, unknown>
   option_list?: { key: string; value: string }[]
 }
 export interface SpeechSettings {
   tts_type?: 'BROWSER' | 'TTS'
+  tts_autoplay?: boolean
+  stt_autosend?: boolean
   tts_model_id?: string | null
   stt_model_id?: string | null
   tts_model_enable?: boolean
   stt_model_enable?: boolean
   tts_model_params_setting?: ParametersMap
 }
-export type ModelKind = 'LLM' | 'STT' | 'TTS' | 'RERANKER'
+export type ModelKind = 'LLM' | 'STT' | 'TTS' | 'RERANKER' | 'IMAGE' | 'TTI'
 export interface ModelChoice { label: string; value: string; disabled: boolean }
 
 /** 按应用归属获取模型，保留已停用模型名称，避免编辑其他设置意外改变绑定。 */
@@ -39,7 +50,7 @@ export async function applicationFile(path: string, body: unknown, token?: strin
   const auth = token ?? useUserStore().token
   try {
     const response = await fetch('/api' + path, {
-      method: 'POST', signal, credentials: 'omit',
+      method: body === undefined ? 'GET' : 'POST', signal, credentials: 'omit',
       headers: { 'Content-Type': 'application/json', Authorization: (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + auth },
       body: JSON.stringify(body)
     })
@@ -84,13 +95,21 @@ export interface AppInput extends SpeechSettings {
   user_input_field_list?: InputField[]
   api_input_field_list?: InputField[]
   show_history?: boolean
+  folder_id?: string | null
+  file_upload_enable?: boolean
+  file_upload_setting?: Record<string, any>
+  show_exec?: boolean
+  language?: string
   name: string
   desc: string
   model_id: string | null
   multiple_rounds_dialogue: boolean
   problem_optimization: boolean
   dataset_setting: RetrievalSettings
-  model_setting: { prompt: string; system?: string; no_references_prompt?: string }
+  model_setting: {
+    prompt: string; system?: string; no_references_prompt?: string
+    reasoning_content_enable?: boolean; reasoning_content_start?: string; reasoning_content_end?: string
+  }
   icon?: string
   show_source?: boolean
   dataset_id_list: string[]
@@ -102,7 +121,7 @@ export interface Application extends AppInput {
   stt_model?: string; tts_model?: string; clean_time?: number
 }
 export interface LinkInfo {
-  authentication?: boolean; show_history?: boolean; password?: string
+  authentication?: boolean; show_history?: boolean; password?: string; show_exec?: boolean; language?: string
   access_token: string; is_active: boolean; access_num: number; white_active: boolean; white_list: string[]; show_source: boolean
 }
 export interface KeyInfo {
@@ -122,7 +141,10 @@ export interface ChatRecord {
   run_time?: number
   operate?: boolean
   execution_details?: Record<string, Record<string, unknown>>
-  form_data?: Record<string, string>
+  form_data?: Record<string, FieldValue>
+  reasoning_content?: string
+  attachments?: ChatFile[]
+  pending_form?: ChatForm
 }
 export interface Paragraph {
   id: string
@@ -188,9 +210,13 @@ export async function chatApi<T>(path: string, token?: string, body?: unknown, m
 /** 流消息以空行分隔。缓冲分片使中文多字节字符和跨网络包的事件可完整解析。 */
 export async function streamAnswer(
   chatId: string, prompt: string, record: ChatRecord, signal: AbortSignal, publicToken?: string, regenerate = false,
-  formData?: Record<string, string>
+  formData?: Record<string, FieldValue>, submission?: FormSubmission
 ) {
   const token = publicToken ?? useUserStore().token
+  const files: Record<string, { id: string }[]> = {}
+  for (const file of record.attachments ?? []) {
+    if (!file.generated) (files[file.type + '_list'] ??= []).push({ id: file.id })
+  }
   try {
     const response = await fetch('/api/application/chat_message/' + encodeURIComponent(chatId), {
       method: 'POST',
@@ -201,7 +227,7 @@ export async function streamAnswer(
         Accept: 'text/event-stream',
         Authorization: (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + token
       },
-      body: JSON.stringify({ message: prompt, stream: true, re_chat: regenerate, form_data: formData })
+      body: JSON.stringify({ message: prompt, stream: true, re_chat: regenerate, form_data: formData, ...files, ...submission })
     })
     if (!response.ok || !response.body || response.headers.get('content-type')?.includes('json')) {
       const data = await response.json().catch(() => null)
@@ -227,6 +253,9 @@ export async function streamAnswer(
           if (chunk.operate !== undefined) record.operate = chunk.has_sources ?? chunk.operate
           if (chunk.paragraph_list) record.paragraph_list = chunk.paragraph_list
           if (chunk.padding_problem_text) record.padding_problem_text = chunk.padding_problem_text
+          if (chunk.reasoning_content) record.reasoning_content = (record.reasoning_content || '') + chunk.reasoning_content
+          if (chunk.form) record.pending_form = chunk.form
+          if (chunk.attachments) record.attachments = chunk.attachments
           record.answer_text += chunk.content || ''
           if (chunk.is_end) return
         }

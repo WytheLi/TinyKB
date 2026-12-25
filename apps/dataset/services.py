@@ -5,12 +5,15 @@ from uuid import UUID
 
 from django.db import transaction
 from django.db.models import Count
+from django.db.models import Exists
+from django.db.models import F
 from django.db.models import OuterRef
 from django.db.models import Q
 from django.db.models import Subquery
 from django.db.models import Sum
 from django.db.models.functions import Length
 from django.utils import timezone
+from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import ValidationError
 
 from apps.application.models import Application
@@ -19,15 +22,19 @@ from apps.embedding.models import Embedding
 from apps.embedding.services import batch_index
 from apps.embedding.services import reindex
 from apps.setting import providers
+from apps.setting.access import grant_filter
 from apps.setting.access import visible
+from apps.setting.folders import validate_folder
 from apps.setting.models import Model
 from apps.setting.models import TeamMemberPermission
 
 from .models import Dataset
 from .models import Document
+from .models import DocumentSource
 from .models import Paragraph
 from .models import Problem
 from .models import ProblemParagraphMapping
+from .models import State
 from .models import Status
 from .models import Type
 
@@ -45,7 +52,7 @@ def fields(instance, *names):
     return result
 
 
-def annotated_datasets(queryset=None):
+def annotated_datasets(queryset=None, user=None):
     """关联应用数量单独聚合，避免多表连接导致文档字数累乘。"""
     links = (
         ApplicationDatasetMapping.objects.filter(dataset_id=OuterRef('pk'))
@@ -55,7 +62,12 @@ def annotated_datasets(queryset=None):
     )
     if queryset is None:
         queryset = Dataset.objects.all()
+    if user:
+        manageable = visible(Dataset.objects.filter(pk=OuterRef('pk')), user, 'DATASET', 'MANAGE')
+        queryset = queryset.annotate(can_manage=Exists(manageable))
     return queryset.annotate(
+        nick_name=F('user__nick_name'),
+        username=F('user__username'),
         char_length=Sum('documents__char_length', default=0),
         document_count=Count('documents'),
         application_mapping_count=Subquery(links),
@@ -65,17 +77,41 @@ def annotated_datasets(queryset=None):
 def dataset_data(dataset, user=None, *, include_documents=False):
     """序列化知识库，详情仅附加操作者有权维护的应用编号。"""
     if not hasattr(dataset, 'document_count'):
-        dataset = annotated_datasets().get(pk=dataset.pk)
+        dataset = annotated_datasets(user=user).get(pk=dataset.pk)
     result = fields(
-        dataset, 'embedding_mode_id', 'name', 'desc', 'user_id', 'type', 'meta', 'char_length', 'document_count'
+        dataset,
+        'folder_id',
+        'file_size_limit',
+        'file_count_limit',
+        'embedding_mode_id',
+        'name',
+        'desc',
+        'user_id',
+        'type',
+        'meta',
+        'char_length',
+        'document_count',
     )
+    result.update(
+        embedding_model_id=result['embedding_mode_id'],
+        nick_name=dataset.nick_name,
+        username=dataset.username,
+        workspace_id='default',
+        resource_type='knowledge',
+        scope='WORKSPACE',
+    )
+    if hasattr(dataset, 'can_manage'):
+        result['can_manage'] = dataset.can_manage
     result['application_mapping_count'] = dataset.application_mapping_count or 0
     if user:
         linked = available_applications(dataset, user).filter(datasets=dataset)
         result['application_id_list'] = [str(pk) for pk in linked.values_list('pk', flat=True)]
     if include_documents:
         result['document_list'] = [
-            document_data(item) for item in dataset.documents.annotate(paragraph_count=Count('paragraphs'))
+            document_data(item)
+            for item in dataset.documents.annotate(
+                paragraph_count=Count('paragraphs'), source_file_name=F('source_file__file_name')
+            )
         ]
     return result
 
@@ -87,22 +123,48 @@ def document_data(document):
         'name',
         'dataset_id',
         'char_length',
+        'source_file_id',
         'status',
+        'index_state',
+        'generate_state',
+        'sync_state',
         'is_active',
         'type',
         'meta',
         'hit_handling_method',
         'directly_return_similarity',
     )
+    result['source_file_name'] = getattr(document, 'source_file_name', None)
+    result['task_status'] = document.sync_state + document.generate_state + document.index_state
+    result['knowledge_id'] = result['dataset_id']
     result['paragraph_count'] = (
         document.paragraph_count if hasattr(document, 'paragraph_count') else document.paragraphs.count()
     )
     return result
 
 
+def document_progress(records):
+    """对当前页一次性聚合每种分段状态，避免逐篇读取正文和分段。"""
+    indexed = {row['id']: row for row in records}
+    for row in records:
+        row['status_meta'] = {'aggs': []}
+    groups = (
+        Paragraph.objects.filter(document_id__in=indexed)
+        .values('document_id', 'sync_state', 'generate_state', 'index_state')
+        .annotate(count=Count('pk'))
+        .order_by()
+    )
+    for group in groups:
+        status = group['sync_state'] + group['generate_state'] + group['index_state']
+        row = indexed[str(group['document_id'])]
+        row['status_meta']['aggs'].append({'status': status, 'count': group['count']})
+    return records
+
+
 def problem_data(problem, paragraph=None):
     """问题库返回关联数量，段落内查询兼容原来的文档和段落编号。"""
     data = fields(problem, 'dataset_id', 'content', 'hit_num', 'star_num', 'trample_num')
+    data['knowledge_id'] = data['dataset_id']
     if paragraph:
         data.update(document_id=str(paragraph.document_id), paragraph_id=str(paragraph.pk))
     if hasattr(problem, 'paragraph_count'):
@@ -120,11 +182,17 @@ def paragraph_data(paragraph):
             'title',
             'content',
             'status',
+            'index_state',
+            'generate_state',
+            'sync_state',
             'is_active',
             'hit_num',
             'star_num',
             'trample_num',
         ),
+        'position': paragraph.position + 1,
+        'task_status': paragraph.sync_state + paragraph.generate_state + paragraph.index_state,
+        'knowledge_id': str(paragraph.dataset_id),
         'problem_list': [problem_data(problem, paragraph) for problem in paragraph.problems.all()],
     }
 
@@ -136,7 +204,7 @@ def available_applications(dataset, user):
         TeamMemberPermission.objects.filter(
             target=dataset.pk, auth_target_type='DATASET', member__team_id=dataset.user_id
         )
-        .filter(Q(manage=True) | Q(use=True))
+        .filter(grant_filter())
         .values('member__user_id')
     )
     return apps.filter(Q(user_id=dataset.user_id) | Q(user_id__in=owners))
@@ -160,6 +228,13 @@ def checked_model(user, model_id, model_type='EMBEDDING'):
     return model
 
 
+def dataset_options(data, owner):
+    """所有创建入口及后台任务均核对目录和上传限制。"""
+    if 'folder_id' in data:
+        validate_folder(owner, 'knowledge', data['folder_id'])
+    return {key: data[key] for key in ('file_size_limit', 'file_count_limit', 'folder_id') if key in data}
+
+
 @transaction.atomic
 def create_dataset(data, user):
     """一次性导入知识库及所有文档。"""
@@ -170,6 +245,7 @@ def create_dataset(data, user):
         created_by=user,
         updated_by=user,
         embedding_mode=checked_model(user, data.get('embedding_mode_id')),
+        **dataset_options(data, user),
     )
     create_documents(dataset, data.get('documents', []), user)
     return dataset
@@ -184,6 +260,10 @@ def edit_dataset(dataset, data, user):
     changed = 'embedding_mode_id' in data and data['embedding_mode_id'] != dataset.embedding_mode_id
     if changed:
         dataset.embedding_mode = checked_model(user, data['embedding_mode_id'])
+    if 'folder_id' in data and user.pk != dataset.user_id:
+        raise PermissionDenied('仅知识库所有者可更改目录')
+    for key, value in dataset_options(data, user).items():
+        setattr(dataset, key, value)
     for key in ('name', 'desc', 'meta'):
         if key in data:
             setattr(dataset, key, data[key])
@@ -269,14 +349,19 @@ def link_rows(paragraphs, user):
     Embedding.objects.bulk_create(batch_index(sources), batch_size=100)
 
 
-def insert_paragraphs(document_rows, user):
+def insert_paragraphs(document_rows, user, *, start=0):
     """跨文档按批写入正文、问题和索引，限制同时驻留内存的向量数量。"""
     paragraphs = []
-    for batch in batched(enumerate(document_rows), 100):
+    previous = None
+    position = start
+    for batch in batched(document_rows, 100):
         current = []
-        for position, (document, row) in batch:
+        for document, row in batch:
+            position = position + 1 if document.pk == previous else start
+            previous = document.pk
             paragraph = Paragraph(
                 position=position,
+                sync_state=State.SUCCESS if document.type == Type.WEB else State.IGNORED,
                 dataset_id=document.dataset_id,
                 document=document,
                 title=row.get('title') or '',
@@ -306,6 +391,15 @@ def update_document(document, user):
 def create_documents(dataset, items, user=None, *, existing=None):
     """统一导入多篇文档，网页替换时复用调用方在当前知识库内锁定的文档。"""
     existing = existing or {}
+    items = list(items)
+    # 同一表格可生成多篇文档。仅允许引用当前用户刚上传的原件，不能以编号转存他人文件。
+    sources = {item['source_file_id'] for item in items if item.get('source_file_id')}
+    if sources:
+        allowed = DocumentSource.objects.select_for_update().filter(
+            pk__in=sources, created_by=user, size__lte=dataset.file_size_limit * 1024 * 1024
+        )
+        if len(sources) > dataset.file_count_limit or set(allowed.values_list('pk', flat=True)) != sources:
+            raise ValidationError('原文件不存在、超出上传限制或无权访问')
     documents = []
     created = []
     changed = []
@@ -318,6 +412,7 @@ def create_documents(dataset, items, user=None, *, existing=None):
             document = Document(
                 dataset=dataset, name=data['name'], type=data.get('type') or Type.BASE, created_by=user
             )
+            document.source_file_id = data.get('source_file_id')
             for key in ('hit_handling_method', 'directly_return_similarity'):
                 if key in data:
                     setattr(document, key, data[key])
@@ -326,6 +421,8 @@ def create_documents(dataset, items, user=None, *, existing=None):
             # 保留人工修改的名称、启用状态及文档编号。
             document.updated_at = now
             changed.append(document)
+        if document.type == Type.WEB:
+            document.sync_state = State.SUCCESS
         document.meta = meta
         document.updated_by = user
         document.status = Status.SUCCESS
@@ -334,7 +431,9 @@ def create_documents(dataset, items, user=None, *, existing=None):
         documents.append((document, rows))
     if changed:
         Paragraph.objects.filter(document__in=changed).delete()
-        Document.objects.bulk_update(changed, ['meta', 'char_length', 'status', 'updated_at', 'updated_by'])
+        Document.objects.bulk_update(
+            changed, ['meta', 'char_length', 'status', 'sync_state', 'updated_at', 'updated_by']
+        )
     Document.objects.bulk_create(created, batch_size=100)
     insert_paragraphs(((document, row) for document, rows in documents for row in rows), user)
     return [document for document, _ in documents]
@@ -371,9 +470,21 @@ def refresh_document(document, user):
 def create_paragraph(document, data, user=None):
     """追加段落及关联问题，按文档加锁防止并发覆盖字数。"""
     document = Document.objects.select_for_update().get(pk=document.pk)
-    paragraph = insert_paragraphs([(document, data)], user)[0]
+    position = document.paragraphs.count()
+    paragraph = insert_paragraphs([(document, data)], user, start=position)[0]
     update_document(document, user)
     return paragraph
+
+
+def normalize_positions(document):
+    """删除或移动后清除序号空洞，调用方必须先锁定文档。"""
+    rows = document.paragraphs.only('pk', 'position')
+    changed = []
+    for index, row in enumerate(rows):
+        if row.position != index:
+            row.position = index
+            changed.append(row)
+    Paragraph.objects.bulk_update(changed, ['position'], batch_size=500)
 
 
 @transaction.atomic
@@ -381,6 +492,7 @@ def delete_paragraph(paragraph, user):
     """删除一段及其问题关联和向量，并更新文档长度。"""
     document = Document.objects.select_for_update().get(pk=paragraph.document_id)
     paragraph.delete()
+    normalize_positions(document)
     update_document(document, user)
 
 

@@ -160,6 +160,10 @@ def compatible_models(provider, configured):
         configured = [*configured, *installed_models(key)]
     elif not configured and key and (provider in endpoints.CLOUD_BASES or provider in endpoints.SELF_HOSTED):
         url = endpoints.service_url(provider)
+        if provider == endpoints.ANTHROPIC:
+            return request_models(
+                url.netloc, url.path + '/models', {'x-api-key': key, 'anthropic-version': '2023-06-01'}
+            )
         path = url.path + ('/v1' if provider in endpoints.SELF_HOSTED else '') + '/models'
         return request_models(url.netloc, path, endpoints.bearer(key), local_http=url.scheme == 'http')
     return [{'id': name} for name in configured]
@@ -175,6 +179,8 @@ def inferred_type(row):
         return 'RERANKER' if 'rerank' in name else 'EMBEDDING'
     if 'rerank' in name:
         return 'RERANKER'
+    if name.startswith(('dall-e', 'gpt-image', 'cogview', 'flux', 'stable-diffusion')) or '/flux.' in name:
+        return 'TTI'
     if 'tts' in name:
         return 'TTS'
     if 'whisper' in name or 'transcribe' in name:
@@ -217,6 +223,18 @@ def refresh_catalog(provider):
         for row in rows:
             kind = inferred_type(row)
             name = row.get('id')
+            # 多模态基础模型可同时作为文本与视觉模型使用，手工目录优先。
+            if (
+                kind == 'LLM'
+                and 'IMAGE' in providers.ADAPTER_FIELDS[provider]
+                and 'IMAGE' not in configured
+                and any(
+                    token in name.lower()
+                    for token in ('vision', '-vl', 'gpt-4o', 'gpt-4.1', 'claude-3', 'gemini-', 'llava')
+                )
+                and compatible_chat(row)
+            ):
+                groups.setdefault('IMAGE', {})[name] = {'label': name, 'retired_at': None}
             if name in assigned or kind not in providers.ADAPTER_FIELDS[provider]:
                 continue
             if kind == 'LLM':

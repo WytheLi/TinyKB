@@ -9,18 +9,20 @@ from rest_framework.parsers import MultiPartParser
 from rest_framework.permissions import AllowAny
 from rest_framework.views import APIView
 
-from apps.setting.access import require_access
 from core.response import StandardResponse
 from core.serializers import validated
 from core.swagger_schema import ACTION_RESPONSES
 
+from . import batch
 from . import files
 from . import processing
 from . import serializers as inputs
 from . import services
 from . import sheets
 from . import tasks
+from . import views
 from . import web
+from .models import DocumentSource
 from .models import File
 from .models import Type
 from .views import WorkspaceView
@@ -40,7 +42,9 @@ class UploadFile(WorkspaceView):
     def post(self, request):
         """以随机编号访问，下载时保留原文件名。"""
         data = validated(inputs.FileInput, request.data)
-        return StandardResponse(data=files.save_file(data['file'], request.user))
+        if request.path.endswith('/oss/file'):
+            data.setdefault('source_type', 'TEMPORARY_120_MINUTE')
+        return StandardResponse(data=files.save_file(data.pop('file'), request.user, **data))
 
 
 class ReadFile(APIView):
@@ -98,7 +102,7 @@ class SpreadsheetDocuments(WorkspaceView):
     def post(self, request, dataset_id):
         """按工作表建立文档，整批校验通过后一次写入。"""
         dataset = get_dataset(request, dataset_id)
-        uploads = validated(inputs.SpreadsheetInput, request.data)['file']
+        uploads = validated(inputs.SpreadsheetInput, request.data, context={'dataset': dataset})['file']
         rows = sheets.parse_uploads(uploads, request.user, qa=self.qa)
         documents = services.create_documents(dataset, rows, request.user)
         return StandardResponse(data=[services.document_data(item) for item in documents])
@@ -109,24 +113,55 @@ class Export(WorkspaceView):
 
     @extend_schema(tags=['知识库'], summary='导出问答工作簿', responses=WORKBOOK)
     def get(self, request, dataset_id, document_id=None):
+        """按文档范围生成工作簿。"""
+        return self.export(request, dataset_id, document_id, zipped=False)
+
+    def export(self, request, dataset_id, document_id, *, zipped):
         """导出完整正文前核对知识库管理权及文档归属。"""
-        dataset = require_access(get_dataset(request, dataset_id), request.user, 'DATASET', 'MANAGE')
+        dataset = get_dataset(request, dataset_id, 'MANAGE')
         documents = dataset.documents.all()
         name = dataset.name
         if document_id:
             documents = documents.filter(pk=document_id)
             name = get_object_or_404(documents).name
-        return sheets.export_documents(documents, name)
+        return sheets.export_documents(documents, name, zipped=zipped)
+
+
+class ExportZip(Export):
+    """将问答工作簿和正文插图导出至同一个 ZIP。"""
+
+    @extend_schema(
+        tags=['知识库'], summary='导出知识库压缩包', responses={(200, 'application/zip'): OpenApiTypes.BINARY}
+    )
+    def get(self, request, dataset_id, document_id=None):
+        """整库和单篇导出共用授权范围。"""
+        return self.export(request, dataset_id, document_id, zipped=True)
+
+
+class DownloadSource(WorkspaceView):
+    """按文档权限提供原件，临时预览标识不能直接用于下载。"""
+
+    @extend_schema(
+        tags=['知识库'], summary='下载文档原件', responses={(200, 'application/octet-stream'): OpenApiTypes.BINARY}
+    )
+    def get(self, request, dataset_id, document_id):
+        """只读访问段落不自动授予原始上传文件的下载权限。"""
+        dataset = get_dataset(request, dataset_id, 'MANAGE')
+        item = get_object_or_404(DocumentSource, documents__dataset=dataset, documents__pk=document_id)
+        return sheets.attachment(bytes(item.content), item.file_name, 'application/octet-stream')
 
 
 class Models(WorkspaceView):
-    """生成关联问题可选的大语言模型。"""
+    """按知识库用途查询可用的向量模型或大语言模型。"""
 
-    @extend_schema(tags=['知识库'], summary='列出可生成问题的模型', responses=inputs.LIST)
-    def get(self, request, dataset_id):
+    model_type = 'LLM'
+
+    @extend_schema(tags=['知识库'], summary='列出知识库可用模型', responses=inputs.LIST)
+    def get(self, request, dataset_id=None):
         """只返回展示字段与标识，避免输出凭据信息。"""
-        require_access(get_dataset(request, dataset_id), request.user, 'DATASET', 'MANAGE')
-        rows = services.available_models(request.user, 'LLM')
+        if dataset_id:
+            get_dataset(request, dataset_id, 'MANAGE')
+        rows = services.available_models(request.user, self.model_type)
         return StandardResponse(
             data=[
                 services.fields(item, 'name', 'model_type', 'provider', 'model_name', 'status', 'is_active')
@@ -135,9 +170,22 @@ class Models(WorkspaceView):
         )
 
 
+class GenerationModels(Models):
+    """保留指定知识库下的对话模型查询路径。"""
+
+    @extend_schema(
+        tags=['知识库'],
+        operation_id='dataset_generation_models',
+        summary='列出可生成问题的模型',
+        responses=inputs.LIST,
+    )
+    def get(self, request, dataset_id):
+        """只允许知识库管理者为当前知识库发起生成。"""
+        return super().get(request, dataset_id)
+
+
 def submit(request, dataset, operation, data):
     """同步和 Celery 执行相同的资源校验，异步任务只发送标识、提示词及操作类型。"""
-    processing.targets(dataset, data)
     if validated(inputs.JobOptions, request.query_params)['async']:
         if operation == 'generate':
             services.checked_model(request.user, data['model_id'], 'LLM')
@@ -167,14 +215,14 @@ class RebuildDocuments(WorkspaceView):
         tags=['知识库'],
         summary='重新向量化文档',
         parameters=[inputs.JobOptions],
-        request=inputs.BatchInput,
+        request=inputs.BatchRefresh,
         responses=ACTION_RESPONSES,
     )
     def put(self, request, dataset_id):
         """重建时保留手工编辑的内容，不触发网页抓取。"""
         dataset = get_dataset(request, dataset_id)
-        data = validated(inputs.BatchInput, request.data)
-        return submit(request, dataset, 'reindex', {'document_id_list': data['id_list']})
+        data = validated(inputs.BatchRefresh, request.data)
+        return submit(request, dataset, 'reindex', data)
 
 
 class SyncDocument(WorkspaceView):
@@ -197,6 +245,111 @@ class SyncDocument(WorkspaceView):
                 data=tasks.enqueue(request.user, 'refresh', {'id_list': [str(document.pk)]}, dataset_id)
             )
         return StandardResponse(data=web.refresh_web(document, request.user))
+
+
+class GenerateDataset(WorkspaceView):
+    """按指定分段状态生成整库关联问题。"""
+
+    @extend_schema(
+        tags=['知识库'],
+        summary='生成全库关联问题',
+        parameters=[inputs.JobOptions],
+        request=inputs.GenerateDataset,
+        responses=ACTION_RESPONSES,
+    )
+    def put(self, request, dataset_id):
+        """未指定状态时保留既有问题并对全部分段追加新问题。"""
+        dataset = get_dataset(request, dataset_id)
+        return submit(request, dataset, 'generate', validated(inputs.GenerateDataset, request.data))
+
+
+class CancelTask(WorkspaceView):
+    """撤销单篇文档中尚未完成的任务。"""
+
+    @extend_schema(tags=['知识库'], summary='取消文档任务', request=inputs.CancelTask, responses=ACTION_RESPONSES)
+    def put(self, request, dataset_id, document_id):
+        """同一文档可以重复取消。"""
+        data = validated(inputs.CancelTask, request.data)
+        processing.cancel(get_dataset(request, dataset_id), [document_id], data['type'])
+        return StandardResponse(data=True)
+
+
+class BatchCancel(WorkspaceView):
+    """批量撤销同一知识库内指定类型的任务。"""
+
+    @extend_schema(tags=['知识库'], summary='批量取消文档任务', request=inputs.BatchCancel, responses=ACTION_RESPONSES)
+    def put(self, request, dataset_id):
+        """全量核实文档归属后再写入取消状态。"""
+        data = validated(inputs.BatchCancel, request.data)
+        processing.cancel(get_dataset(request, dataset_id), data['id_list'], data['type'])
+        return StandardResponse(data=True)
+
+
+class AdjustPosition(WorkspaceView):
+    """按目标序号调整段落顺序。"""
+
+    @extend_schema(
+        tags=['知识库'],
+        summary='调整段落顺序',
+        parameters=[inputs.PositionInput],
+        request=None,
+        responses=ACTION_RESPONSES,
+    )
+    def put(self, request, dataset_id, document_id):
+        """更新前检查知识库、文档和段落三者的归属。"""
+        data = validated(inputs.PositionInput, request.query_params)
+        batch.adjust_position(get_document(request, dataset_id, document_id), data, request.user)
+        return StandardResponse(data=True)
+
+
+class LinkProblem(WorkspaceView):
+    """工作区路径以查询参数传递问题与段落编号。"""
+
+    remove = False
+
+    @extend_schema(
+        tags=['知识库'],
+        summary='关联或解除已有问题',
+        parameters=[inputs.LinkInput],
+        request=None,
+        responses=ACTION_RESPONSES,
+    )
+    def put(self, request, dataset_id, document_id):
+        """解除关联时保留知识库内的原问题。"""
+        data = validated(inputs.LinkInput, request.query_params)
+        paragraph = views.get_paragraph(request, dataset_id, document_id, data['paragraph_id'])
+        batch.association(paragraph, data['problem_id'], request.user, remove=self.remove)
+        return StandardResponse(data=True)
+
+
+class CreateDocuments(WorkspaceView):
+    """新版批量创建通过 PUT 复用原有的请求校验和导入事务。"""
+
+    put = views.BatchDocuments.post
+
+
+class DeleteDocuments(WorkspaceView):
+    """新版批量删除文档。"""
+
+    put = views.BatchDocuments.delete
+
+
+class DeleteParagraphs(WorkspaceView):
+    """新版批量删除段落。"""
+
+    put = views.BatchParagraphs.delete
+
+
+class AssociateQuestions(WorkspaceView):
+    """新版批量关联问题。"""
+
+    put = views.BatchQuestions.post
+
+
+class DeleteQuestions(WorkspaceView):
+    """新版批量删除问题。"""
+
+    put = views.BatchQuestions.delete
 
 
 class GenerateDocuments(WorkspaceView):

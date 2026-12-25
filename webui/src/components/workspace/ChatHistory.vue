@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
-import { Button, Drawer, Empty, Popconfirm, Spin } from 'ant-design-vue'
-import { DeleteOutlined, HistoryOutlined, MenuFoldOutlined } from '@ant-design/icons-vue'
+import { Button, Drawer, Empty, Input, Modal, Popconfirm, Spin } from 'ant-design-vue'
+import { DeleteOutlined, EditOutlined, HistoryOutlined, MenuFoldOutlined } from '@ant-design/icons-vue'
 import { chatApi, useJob } from '@/api/application'
 import { mergePage, type Page } from '@/api/workspace'
 import { ApiError } from '@/request'
@@ -11,6 +11,20 @@ interface Entry { id: string; abstract: string; create_time: string }
 const props = defineProps<{ appId: string; token: string; active: string; disabled: boolean }>()
 const emit = defineEmits<{ restore: [id: string]; reset: []; expired: [] }>()
 const open = ref(false)
+const editing = ref<Entry>()
+const title = ref('')
+
+/** 改名完成后保留侧栏选中状态，交由服务端校验会话归属。 */
+function rename() {
+  const row = editing.value
+  const abstract = title.value.trim()
+  if (!row || !abstract) return
+  void run(async () => {
+    await chatApi('/application/' + props.appId + '/chat/client/' + row.id, props.token, { abstract }, 'PUT')
+    row.abstract = abstract
+    editing.value = undefined
+  })
+}
 const route = useRoute()
 const desktop = matchMedia('(min-width: 960px)')
 const wide = ref(desktop.matches)
@@ -66,6 +80,7 @@ function load(next = 1, remove?: string) {
       <div v-for="row in rows" :key="row.id" class="history-row">
         <Button :type="row.id === active ? 'primary' : 'text'" :disabled="busy || disabled" :title="row.abstract"
           @click="emit('restore', row.id); open = false">{{ row.abstract || '未命名对话' }}</Button>
+        <Button type="text" title="重命名对话" :disabled="busy || disabled" @click="editing = row; title = row.abstract"><EditOutlined /></Button>
         <Popconfirm title="确定删除这段对话吗？" @confirm="load(1, row.id)">
           <Button type="text" title="删除对话" :disabled="busy || disabled" danger><DeleteOutlined /></Button>
         </Popconfirm>
@@ -73,11 +88,15 @@ function load(next = 1, remove?: string) {
       <Button v-if="rows.length < total" block :loading="busy" @click="load(page + 1)">加载更多</Button>
     </Spin>
   </component>
+  <Modal :open="!!editing" title="重命名对话" :ok-button-props="{ disabled: !title.trim() }"
+    :confirm-loading="busy" @ok="rename" @cancel="editing = undefined">
+    <Input v-model:value="title" :maxlength="1024" placeholder="会话标题" @press-enter="rename" />
+  </Modal>
 </template>
 
 <style scoped>
 .chat-history-pinned { position:fixed; inset:0 auto 0 0; width:264px; padding:26px 12px; overflow-y:auto; background:#f3f7f6; border-right:1px solid #dde9e6 }
 .start { margin:18px 0 }
-.history-row { display:grid; grid-template-columns:minmax(0,1fr) 40px; margin-bottom:8px }
+.history-row { display:grid; grid-template-columns:minmax(0,1fr) 33px 33px; margin-bottom:8px }
 .history-row button { overflow:hidden; text-overflow:ellipsis; text-align:left }
 </style>

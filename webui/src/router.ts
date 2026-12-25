@@ -28,9 +28,9 @@ const router = createRouter({
       meta: { requiresAuth: true, title: '首页' },
       component: () => import('@/views/Home.vue'),
       children: [
-        { path: 'function-lib', alias: ['/function_lib','/function'], name: 'functionLib', meta: { title: '函数库' }, component: () => import('@/views/Functions.vue') },
+        { path: 'function-lib', alias: ['/function_lib','/function','/tool','/workspace/default/tool'], name: 'functionLib', meta: { title: '函数库' }, component: () => import('@/views/Functions.vue') },
         { path: 'first', name: 'first', meta: { title: '首页' }, component: () => import('@/views/Section.vue') },
-        { path: 'app', name: 'app', meta: { title: '应用' }, component: () => import('@/views/application/Catalog.vue') },
+        { path: 'app', alias: ['/workspace/default/application'], name: 'app', meta: { title: '应用' }, component: () => import('@/views/application/Catalog.vue') },
         { path: 'application', name: 'application', meta: { title: '应用', menu: 'app' }, component: () => import('@/views/application/Catalog.vue') },
         { path: 'application/create', name: 'CreateApplication', meta: { title: '创建应用', menu: 'app' }, component: () => import('@/views/application/Editor.vue') },
         {
@@ -44,7 +44,7 @@ const router = createRouter({
             { path: 'log', name: 'Log', meta: { title: '对话日志' }, component: () => import('@/views/application/Logs.vue') }
           ]
         },
-        { path: 'dataset', name: 'dataset', meta: { title: '数据集' }, component: () => import('@/views/dataset/Catalog.vue') },
+        { path: 'dataset', alias: ['/knowledge','/workspace/default/knowledge'], name: 'dataset', meta: { title: '数据集' }, component: () => import('@/views/dataset/Catalog.vue') },
         { path: 'dataset/:type(create|upload)', name: 'CreateDataset', meta: { title: '导入文档', menu: 'dataset' }, component: () => import('@/views/dataset/Import.vue') },
         {
           path: 'dataset/:id',

@@ -21,6 +21,7 @@ class User(AbstractUser, BaseModel):
     is_active = models.BooleanField(default=True)
     nick_name = models.CharField(max_length=64, blank=True, verbose_name='姓名')
     phone = models.CharField(max_length=32, blank=True, verbose_name='手机号')
+    language = models.CharField(max_length=10, default='zh-CN', verbose_name='界面语言')
     must_change_password = models.BooleanField(default=False, verbose_name='下次登录时修改初始密码')
     # 后台访问资格独立于业务角色，已有账户和新注册账户默认关闭。
     is_staff = models.BooleanField(default=False, verbose_name='可登录管理站点')

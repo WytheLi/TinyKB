@@ -13,11 +13,12 @@ export interface User {
   phone?: string
   is_active?: boolean
   date_joined?: string
+  language?: string
 }
 
 /** 公开配置只用于控制登录入口和显示版本，最终授权由后端完成。 */
 export async function systemProfile() {
-  return (await get<{ version: string; allow_registration: boolean }>('/profile')).data
+  return (await get<{ version: string; allow_registration: boolean; login_captcha?: boolean }>('/profile')).data
 }
 
 /** 首次登录只用当前的临时密码会话换取正式密码。 */
@@ -29,6 +30,8 @@ export function initialPassword(token: string, passwords: PasswordPair) {
 export interface Credentials {
   username: string
   password: string
+  captcha?: string
+  captcha_id?: string
 }
 
 /** 验证码按用途隔离，保留以 0 开头的数字。 */
@@ -51,6 +54,11 @@ async function request<T>(path: string, body?: object, token?: string): Promise<
     ? await get<T>(url, undefined, { token })
     : await post<T>(url, undefined, body, { token })
   return result.data
+}
+
+/** 图片和一次性标识必须成对刷新。 */
+export function captcha() {
+  return request<{ captcha: string; captcha_id: string }>('/captcha')
 }
 
 /** 登录并获取令牌。 */

@@ -6,12 +6,16 @@ from drf_spectacular.utils import inline_serializer
 from rest_framework import serializers
 
 from apps.embedding.serializers import SearchInput
+from apps.setting.folders import FolderField
 from core.serializers import SimilarityField
 from core.serializers import validated
 from core.swagger_schema import ErrorResponse
 from core.swagger_schema import StandardResponseSerializer
 
+from .files import LIFETIMES
+from .files import SOURCES
 from .models import HitHandlingMethod
+from .models import State
 from .models import Status
 from .splitting import compile_patterns
 from .web import site_url
@@ -20,6 +24,8 @@ from .web import site_url
 class DatasetQuery(serializers.Serializer):
     """知识库列表与分页共用名称、描述筛选条件。"""
 
+    folder_id = FolderField()
+    create_user = serializers.IntegerField(required=False, min_value=1)
     name = serializers.CharField(required=False, allow_blank=True, max_length=64)
     desc = serializers.CharField(required=False, allow_blank=True, max_length=256)
 
@@ -27,7 +33,17 @@ class DatasetQuery(serializers.Serializer):
 class DocumentQuery(serializers.Serializer):
     """文档列表与分页支持按处理状态、是否启用、文档名称和命中类型筛选。"""
 
-    status = serializers.ChoiceField(choices=Status.choices, required=False, allow_blank=True)
+    status = serializers.ChoiceField(choices=[*Status.values, State.IGNORED], required=False, allow_blank=True)
+    task_type = serializers.ChoiceField(choices=(1, 2, 3), required=False)
+    order_by = serializers.ChoiceField(
+        choices=[
+            prefix + key
+            for key in ('create_time', 'update_time', 'char_length', 'paragraph_count', 'name')
+            for prefix in ('', '-')
+        ],
+        required=False,
+        allow_blank=True,
+    )
     # GET 查询未携带此参数时不受 HTML 表单隐式 False 的影响。
     is_active = serializers.BooleanField(required=False, allow_null=True)
 
@@ -87,6 +103,7 @@ class DocumentInput(HitSettings):
 
     name = serializers.CharField(max_length=150)
     paragraphs = ParagraphInput(many=True, required=False)
+    source_file_id = serializers.UUIDField(required=False, allow_null=True)
 
 
 class DocumentEdit(HitSettings):
@@ -102,7 +119,24 @@ class DocumentEdit(HitSettings):
     is_active = serializers.BooleanField(required=False)
 
 
-class DatasetInfo(serializers.Serializer):
+class DatasetOptions(serializers.Serializer):
+    """工作区目录、模型与上传上限，兼容旧版 embedding_mode_id。"""
+
+    folder_id = FolderField()
+    file_size_limit = serializers.IntegerField(min_value=1, max_value=1000, required=False)
+    file_count_limit = serializers.IntegerField(min_value=1, max_value=1000, required=False)
+    embedding_model_id = serializers.UUIDField(required=False, allow_null=True)
+
+    def validate(self, attrs):
+        """统一新旧参数，拒绝有歧义的模型选择。"""
+        if 'embedding_model_id' in attrs:
+            value = attrs.pop('embedding_model_id')
+            if attrs.setdefault('embedding_mode_id', value) != value:
+                raise serializers.ValidationError('向量模型参数不一致')
+        return attrs
+
+
+class DatasetInfo(DatasetOptions):
     """两类知识库共用的基础信息。"""
 
     embedding_mode_id = serializers.UUIDField(required=False, allow_null=True)
@@ -117,7 +151,7 @@ class DatasetInput(DatasetInfo):
     documents = DocumentInput(many=True, required=False)
 
 
-class DatasetEdit(serializers.Serializer):
+class DatasetEdit(DatasetOptions):
     """管理者可以更新描述、站点参数与应用关联。"""
 
     embedding_mode_id = serializers.UUIDField(required=False, allow_null=True)
@@ -159,7 +193,16 @@ class RefreshOptions(JobOptions):
 class WebInput(DatasetInfo, JobOptions):
     """站点入口由抓取器统一校验网络可达范围。"""
 
-    url = serializers.CharField(max_length=2048, validators=[site_url])
+    url = serializers.CharField(max_length=2048, validators=[site_url], required=False)
+    source_url = serializers.CharField(max_length=2048, validators=[site_url], required=False)
+
+    def validate(self, attrs):
+        """兼容两个版本的站点入口参数。"""
+        attrs = super().validate(attrs)
+        if not attrs.setdefault('url', attrs.pop('source_url', None)):
+            raise serializers.ValidationError('请输入网页地址')
+        return attrs
+
     selector = serializers.CharField(
         max_length=256, required=False, allow_blank=True, allow_null=True, validators=[validate_selector]
     )
@@ -242,21 +285,32 @@ class DatasetHitInput(SearchInput):
     """限定命中测试的候选数量和最低分。"""
 
 
-class SplitInput(serializers.Serializer):
+class UploadLimits(serializers.Serializer):
+    """未指定知识库时沿用默认上传上限，分段预览与表格导入复用校验。"""
+
+    def validate_file(self, uploads):
+        """在读取文件前检查整批数量和单个大小。"""
+        dataset = self.context.get('dataset')
+        count = dataset.file_count_limit if dataset else 50
+        size = dataset.file_size_limit if dataset else 100
+        if len(uploads) > count:
+            raise serializers.ValidationError(f'每次最多上传 {count} 个文件')
+        if any(upload.size > size * 1024 * 1024 for upload in uploads):
+            raise serializers.ValidationError(f'单个文件不得超过 {size} MB')
+        return uploads
+
+
+class SplitInput(UploadLimits):
     """从 multipart 接受重复的文件和分段规则字段。"""
 
-    file = serializers.ListField(child=serializers.FileField(allow_empty_file=True), allow_empty=False, max_length=50)
+    file = serializers.ListField(
+        child=serializers.FileField(allow_empty_file=True), allow_empty=False, max_length=1000
+    )
     patterns = serializers.ListField(
         child=serializers.CharField(max_length=512, trim_whitespace=False), max_length=30, required=False
     )
     with_filter = serializers.BooleanField(required=False, default=False)
     limit = serializers.IntegerField(required=False, default=4096, min_value=50, max_value=100000)
-
-    def validate_file(self, uploads):
-        """先核验整批文件，超限时不读取任何文件内容。"""
-        if any(upload.size > 100 * 1024 * 1024 for upload in uploads):
-            raise serializers.ValidationError('单个文件不得超过 100 MB')
-        return uploads
 
     def validate_patterns(self, patterns):
         """在读取文件前检查规则语法，编译结果在本批上传中复用。"""
@@ -294,16 +348,16 @@ LIST = {200: DatasetListResult, 'default': ErrorResponse}
 PAGE = {200: DatasetPageResult, 'default': ErrorResponse}
 
 
-class SpreadsheetInput(serializers.Serializer):
+class SpreadsheetInput(UploadLimits):
     """问答模板和普通表格采用相同的多文件上传约定。"""
 
-    file = serializers.ListField(child=serializers.FileField(), allow_empty=False, max_length=50)
+    file = serializers.ListField(child=serializers.FileField(), allow_empty=False, max_length=1000)
 
     def validate_file(self, items):
         """只解析支持的表格格式。"""
-        for item in items:
-            if not item.name.lower().endswith(('.csv', '.xls', '.xlsx')) or item.size > 100 * 1024 * 1024:
-                raise serializers.ValidationError('仅支持不超过 100 MB 的 CSV、XLS、XLSX 文件')
+        for item in super().validate_file(items):
+            if not item.name.lower().endswith(('.csv', '.xls', '.xlsx', '.zip')):
+                raise serializers.ValidationError('仅支持 CSV、XLS、XLSX 文件和问答 ZIP 包')
         return items
 
 
@@ -321,6 +375,18 @@ class FileInput(serializers.Serializer):
     """工作流附件或音频。"""
 
     file = serializers.FileField()
+    source_type = serializers.ChoiceField(choices=[*SOURCES, *LIFETIMES], required=False)
+    source_id = serializers.CharField(max_length=64, required=False, allow_null=True)
+
+    def validate(self, attrs):
+        """临时附件忽略占位来源编号，持久附件要求有效的资源主键。"""
+        kind = attrs.get('source_type')
+        identifier = attrs.pop('source_id', None)
+        if kind in SOURCES:
+            attrs['source_id'] = serializers.UUIDField().run_validation(identifier)
+        elif not kind and identifier:
+            raise serializers.ValidationError('请指定附件来源类型')
+        return attrs
 
     def validate_file(self, upload):
         """限制单个附件大小，避免意外写入超大二进制内容。"""
@@ -329,7 +395,46 @@ class FileInput(serializers.Serializer):
         return upload
 
 
-class GenerateDocuments(serializers.Serializer):
+class TaskSelection(serializers.Serializer):
+    """只重试选中状态的分段，缺省处理全部。"""
+
+    state_list = serializers.ListField(
+        # 旧版在撤销中使用 4，当前实现直接写入 5，兼容旧客户端传来的完整状态集合。
+        child=serializers.ChoiceField(choices=[*State.values, '4']),
+        required=False,
+        allow_empty=False,
+    )
+
+
+class BatchRefresh(BatchInput, TaskSelection):
+    """批量重建指定文档内符合状态的分段。"""
+
+
+class CancelTask(serializers.Serializer):
+    """取消指定类型的任务，1 为向量化，2 为生成问题，3 为同步。"""
+
+    type = serializers.IntegerField(min_value=1, max_value=3)
+
+
+class BatchCancel(BatchInput, CancelTask):
+    """整批撤销同种任务。"""
+
+
+class PositionInput(serializers.Serializer):
+    """段落位置从 1 开始。"""
+
+    paragraph_id = serializers.UUIDField()
+    new_position = serializers.IntegerField(min_value=1)
+
+
+class LinkInput(serializers.Serializer):
+    """按问题与段落编号建立或解除关联。"""
+
+    paragraph_id = serializers.UUIDField()
+    problem_id = serializers.UUIDField()
+
+
+class GenerateDocuments(TaskSelection):
     """选择对话模型，并将分段正文代入提示词。"""
 
     document_id_list = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=500)
@@ -341,6 +446,12 @@ class GenerateDocuments(serializers.Serializer):
         if '{data}' not in prompt:
             raise serializers.ValidationError('请在提示词中添加分段内容占位符 {data}')
         return prompt
+
+
+class GenerateDataset(GenerateDocuments):
+    """按任务状态选择全库分段。"""
+
+    document_id_list = None
 
 
 class GenerateParagraphs(GenerateDocuments):

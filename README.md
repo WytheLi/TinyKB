@@ -28,7 +28,7 @@ uv run python manage.py createsuperuser --settings=settings.development
 uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development --noreload
 ```
 
-供应商目录的表结构由数据库迁移创建，供应商记录由[初始化脚本](scripts/init_model_providers.py)写入。首次部署或增加供应商时手动运行脚本，默认保留已有启用状态和排序。
+数据库迁移只创建供应商目录表。首次部署或增加供应商时，手动运行 [init_model_providers 管理命令](apps/setting/management/commands/init_model_providers.py)，默认保留已有启用状态和排序。
 
 ### 4. 每 30 分钟同步供应商模型目录
 

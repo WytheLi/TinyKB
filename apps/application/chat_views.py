@@ -5,6 +5,7 @@ from django.db import transaction
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
+from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.renderers import JSONRenderer
 
@@ -39,6 +40,7 @@ from .serializers import PreviewInput
 from .serializers import RecordSerializer
 from .serializers import StatisticsQuery
 from .serializers import VoteInput
+from .services import add_to_dataset
 from .services import chat_list
 from .services import get_record
 from .services import improve
@@ -132,6 +134,12 @@ class LogDetail(ManagementView):
         return StandardResponse(data=True)
 
 
+class HistoryQuery(serializers.Serializer):
+    """客户端可从最近的一轮起分页获取历史记录。"""
+
+    order_asc = serializers.BooleanField(default=True)
+
+
 def history_for(request, app, chat_id):
     """访客历史只展示本人问答，来源、提示词和内部执行详情分别控制。"""
     auth = request.auth
@@ -143,7 +151,14 @@ def history_for(request, app, chat_id):
             ).exists()
         ):
             raise PermissionDenied('无权访问此会话')
-    return record_list(app, chat_id)
+    elif not isinstance(auth, ApplicationAuth) and request.user.pk != app.user_id:
+        if not Chat.objects.filter(
+            application=app, pk=chat_id, is_deleted=False, participant=participant(request)
+        ).exists():
+            require_access(app, request.user, 'APPLICATION', 'MANAGE')
+    params = validated(HistoryQuery, request.query_params)
+    records = record_list(app, chat_id)
+    return records if params['order_asc'] else records.order_by('-index')
 
 
 def history_serializer(request):
@@ -156,7 +171,7 @@ def history_serializer(request):
 class Records(InvocationView):
     """问答明细。"""
 
-    @extend_schema(tags=['对话日志'], summary='查询问答记录', responses=schema.RECORDS)
+    @extend_schema(tags=['对话日志'], summary='查询问答记录', parameters=[HistoryQuery], responses=schema.RECORDS)
     def get(self, request, application_id, chat_id):
         """按生成顺序返回记录。"""
         app = application_for(request, application_id)
@@ -170,7 +185,7 @@ class RecordPage(InvocationView):
         operation_id='application_record_page',
         tags=['对话日志'],
         summary='分页查询问答记录',
-        parameters=PAGE_PARAMETERS,
+        parameters=[HistoryQuery, *PAGE_PARAMETERS],
         responses=schema.RECORD_PAGE,
     )
     def get(self, request, application_id, chat_id, current_page, page_size):
@@ -208,13 +223,33 @@ class Improvements(ManagementView):
         return StandardResponse(data=[paragraph_data(item) for item in paragraphs])
 
 
+class AddKnowledgeInput(serializers.Serializer):
+    """将选中的会话批量标注到同一文档。"""
+
+    chat_ids = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=1000)
+    knowledge_id = serializers.UUIDField()
+    document_id = serializers.UUIDField()
+
+
+class AddKnowledge(ManagementView):
+    """批量标注并同步重建新增问答索引。"""
+
+    @extend_schema(
+        tags=['对话标注'], summary='批量添加到知识库', request=AddKnowledgeInput, responses={200: OpenApiTypes.OBJECT}
+    )
+    def post(self, request, application_id):
+        """复核应用日志和目标文档的权限。"""
+        app = application_for(request, application_id, logs=True)
+        return StandardResponse(data=add_to_dataset(app, request.user, validated(AddKnowledgeInput, request.data)))
+
+
 class Improve(ManagementView):
     """将人工答案添加到指定文档。"""
 
     @extend_schema(tags=['对话标注'], summary='新增回答标注', request=ImproveInput, responses=schema.RECORD)
     def put(self, request, application_id, chat_id, chat_record_id, dataset_id, document_id):
-        """需同时具有应用使用权和目标知识库管理权。"""
-        app = application_for(request, application_id)
+        """需同时具有应用日志和目标知识库管理权。"""
+        app = application_for(request, application_id, logs=True)
         data = validated(ImproveInput, request.data)
         record = improve(app, chat_id, chat_record_id, dataset_id, document_id, request.user, data)
         return StandardResponse(data=RecordSerializer(record).data)
@@ -255,8 +290,14 @@ class RecordDetail(InvocationView):
         record = get_record(app, chat_id, chat_record_id)
         auth = request.auth
         if isinstance(auth, ApplicationAuth) and auth.public:
-            if not auth.link.show_source or auth.participant != record.chat.participant or record.chat.is_deleted:
+            if (
+                not (auth.link.show_source or auth.link.show_exec)
+                or auth.participant != record.chat.participant
+                or record.chat.is_deleted
+            ):
                 raise PermissionDenied('无权查看知识来源')
+        elif not isinstance(auth, ApplicationAuth) and participant(request) != record.chat.participant:
+            require_access(app, request.user, 'APPLICATION', 'MANAGE')
         return StandardResponse(data=history_serializer(request)(record).data)
 
 

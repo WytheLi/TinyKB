@@ -1,4 +1,4 @@
-"""团队成员管理。只允许所有者授权自己名下的数据集和应用。"""
+"""团队成员管理。只允许所有者授权自己名下的资源。"""
 
 from functools import cached_property
 from uuid import UUID
@@ -6,6 +6,7 @@ from uuid import UUID
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
+from django.db.models import Value
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework import serializers
@@ -136,6 +137,7 @@ class GrantSerializer(serializers.Serializer):
     target_id = serializers.UUIDField()
     type = serializers.ChoiceField(choices=TeamMemberPermission.Target.choices)
     operate = OperationsSerializer()
+    follow_role = serializers.BooleanField(default=False)
 
 
 class GrantsSerializer(serializers.Serializer):
@@ -145,12 +147,19 @@ class GrantsSerializer(serializers.Serializer):
 
     @cached_property
     def resources(self):
-        """按资源类型各查一次，校验和返回矩阵复用当前请求中的资源清单。"""
+        """共享一个资源目录查询，排序后按类型拆分，避免成员或资源数量引入循环查询。"""
         owner = self.context['request'].user
-        return {
-            'DATASET': dict(owner.datasets.order_by('name', 'pk').values_list('pk', 'name')),
-            'APPLICATION': dict(owner.application_set.order_by('name', 'pk').values_list('pk', 'name')),
+        sources = {
+            'DATASET': owner.datasets,
+            'APPLICATION': owner.application_set,
+            'MODEL': owner.model_set,
+            'TOOL': owner.functionlib_set,
         }
+        rows = [qs.order_by().values_list('id', 'name', Value(kind)) for kind, qs in sources.items()]
+        result = {kind: {} for kind in sources}
+        for pk, name, kind in rows[0].union(*rows[1:], all=True).order_by('name', 'id'):
+            result[kind][pk] = name
+        return result
 
     @cached_property
     def assigned(self):
@@ -158,6 +167,12 @@ class GrantsSerializer(serializers.Serializer):
         if self.instance is None:
             return {}
         return {(row.auth_target_type, row.target): row for row in self.instance.permissions.all()}
+
+    @cached_property
+    def member_roles(self):
+        """仅在存在跟随角色的授权时查询一次成员分组，无业务角色的成员不获得查看权。"""
+        groups = get_user_model().objects.filter(pk=self.instance.user_id, is_active=True)
+        return {'ADMIN' if admin else name for admin, name in groups.values_list('is_superuser', 'groups__name')}
 
     def permission_matrix(self):
         """返回所有可分配资源，所有者默认具有管理权限。"""
@@ -167,7 +182,12 @@ class GrantsSerializer(serializers.Serializer):
             rows = []
             for target, name in resources.items():
                 item = self.assigned.get((kind, target))
+                role = bool(item and item.follow_role)
                 manage = member is None or bool(item and item.manage)
+                use = bool(item and item.use)
+                if role:
+                    manage = 'ADMIN' in self.member_roles
+                    use = 'USER' in self.member_roles
                 rows.append(
                     {
                         'id': target,
@@ -175,7 +195,8 @@ class GrantsSerializer(serializers.Serializer):
                         'type': kind,
                         'user_id': self.context['request'].user.pk,
                         'member_id': member.pk if member else 'root',
-                        'operate': {'USE': manage or bool(item and item.use), 'MANAGE': manage},
+                        'follow_role': role,
+                        'operate': {'USE': manage or use, 'MANAGE': manage},
                     }
                 )
             result[kind] = rows
@@ -199,17 +220,18 @@ class GrantsSerializer(serializers.Serializer):
         for row in rows:
             key = (row['type'], row['target_id'])
             item = self.assigned.get(key)
-            manage = row['operate']['MANAGE']
-            use = manage or row['operate']['USE']
-            if not use:
+            role = row['follow_role']
+            manage = not role and row['operate']['MANAGE']
+            use = not role and (manage or row['operate']['USE'])
+            if not use and not role:
                 if item:
                     remove.append(item.pk)
                     del self.assigned[key]
                 continue
             if item:
-                if (item.use, item.manage) == (use, manage):
+                if (item.use, item.manage, item.follow_role) == (use, manage, role):
                     continue
-                item.use, item.manage, item.updated_by = use, manage, owner
+                item.use, item.manage, item.follow_role, item.updated_by = use, manage, role, owner
                 item.updated_at = timezone.now()
                 change.append(item)
             else:
@@ -219,6 +241,7 @@ class GrantsSerializer(serializers.Serializer):
                     target=key[1],
                     use=use,
                     manage=manage,
+                    follow_role=role,
                     created_by=owner,
                     updated_by=owner,
                 )
@@ -226,5 +249,5 @@ class GrantsSerializer(serializers.Serializer):
                 self.assigned[key] = item
         instance.permissions.filter(pk__in=remove).delete()
         TeamMemberPermission.objects.bulk_create(create)
-        TeamMemberPermission.objects.bulk_update(change, ['use', 'manage', 'updated_by', 'updated_at'])
+        TeamMemberPermission.objects.bulk_update(change, ['use', 'manage', 'follow_role', 'updated_by', 'updated_at'])
         return instance

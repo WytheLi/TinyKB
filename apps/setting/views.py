@@ -4,6 +4,8 @@ from functools import partial
 
 from django.db import IntegrityError
 from django.db import transaction
+from django.db.models import Exists
+from django.db.models import OuterRef
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
@@ -123,6 +125,11 @@ class Catalog(WorkspaceView):
     def get(self, request, method):
         """动态表单的依赖选项由客户端按步骤请求。"""
         params = validated(CatalogQuery, request.query_params, context={'method': method, 'user': request.user})
+        if method == 'model_params_form':
+            model = Model(
+                provider=params['provider'], model_type=params['model_type'], model_name=params.get('model_name', '')
+            )
+            return StandardResponse(data=providers.model_params_form(model))
         return StandardResponse(data=providers.catalog(params['provider'], method, params.get('model_type')))
 
 
@@ -163,10 +170,14 @@ class Models(WorkspaceView):
         parameters=[ModelQuery],
         responses=LIST,
     )
-    def get(self, request):
+    def get(self, request, shared=False):
         """支持模糊名称和精确供应商、类型、基础模型筛选。"""
         params = validated(ModelQuery, request.query_params, context={'user': request.user})
         rows = visible(Model.objects.select_related('user'), request.user, 'MODEL').order_by('-created_at', 'id')
+        if shared:
+            rows = rows.filter(permission_type=Model.Permission.PUBLIC)
+        delegated = visible(Model.objects.filter(pk=OuterRef('pk')), request.user, 'MODEL', 'MANAGE')
+        rows = rows.annotate(can_manage=Exists(delegated))
         for field, value in params.items():
             if value:
                 rows = rows.filter(**{'name__icontains' if field == 'name' else field: value})
@@ -244,7 +255,7 @@ class PauseDownload(WorkspaceView):
 
 
 class ModelParamsForm(WorkspaceView):
-    """公开模型的使用者能读取参数约束，仅所有者能更改。"""
+    """模型使用者可读取参数约束，所有者与受托管理者可修改参数。"""
 
     @extend_schema(tags=['模型'], summary='模型参数表单', responses=LIST)
     def get(self, request, model_id):
@@ -258,7 +269,9 @@ class ModelParamsForm(WorkspaceView):
     @transaction.atomic
     def put(self, request, model_id):
         """空列表恢复默认表单，禁止同名参数重复定义。"""
-        model = get_object_or_404(Model.objects.select_for_update(), pk=model_id, user=request.user)
+        model = get_object_or_404(
+            visible(Model.objects.select_for_update(of=('self',)), request.user, 'MODEL', 'MANAGE'), pk=model_id
+        )
         if model.status == Model.Status.DOWNLOAD:
             raise ValidationError('下载中不能修改模型参数')
         fields = validated(ParameterField, request.data, many=True, context={'model': model}, max_length=30)

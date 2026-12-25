@@ -1,5 +1,6 @@
 """应用关联、对话日志及人工反馈的业务操作。"""
 
+from copy import copy
 from datetime import time
 from datetime import timedelta
 
@@ -22,10 +23,14 @@ from apps.dataset.models import Document
 from apps.dataset.models import Paragraph
 from apps.dataset.models import Problem
 from apps.dataset.services import create_paragraph
+from apps.dataset.services import insert_paragraphs
+from apps.dataset.services import update_document
 from apps.embedding.services import require_compatible
 from apps.setting import providers
+from apps.setting.access import grant_filter
 from apps.setting.access import require_access
 from apps.setting.access import visible
+from apps.setting.folders import validate_folder
 from apps.setting.models import Model
 from apps.setting.models import TeamMemberPermission
 
@@ -63,7 +68,10 @@ def selected_model(model_id, owner):
         return None
     model = get_object_or_404(Model, pk=model_id)
     require_access(model, owner, 'MODEL')
-    providers.check_model(model)
+    if model.model_type == 'IMAGE':
+        providers.check_model(model, 'IMAGE')
+    else:
+        providers.check_model(model)
     return model
 
 
@@ -76,7 +84,7 @@ def dataset_prefetch(user):
         member__user_id=OuterRef('applications__user_id'),
         auth_target_type='DATASET',
         target=OuterRef('pk'),
-    ).filter(Q(manage=True) | Q(use=True))
+    ).filter(grant_filter())
     allowed = datasets.filter(
         Q(user_id=F('applications__user_id')) | Exists(grants), applications__user__is_active=True
     )
@@ -98,12 +106,64 @@ def application_list(user, filters):
         .annotate(has_version=Exists(WorkFlowVersion.objects.filter(application_id=OuterRef('pk'))))
     )
     queryset = visible(apps, user, 'APPLICATION')
+    if 'folder_id' in filters:
+        queryset = queryset.filter(folder_id=filters['folder_id'])
+    if owner_id := filters.get('create_user') or filters.get('user_id'):
+        queryset = queryset.filter(user_id=owner_id)
     if filters.get('type'):
         queryset = queryset.filter(type=filters['type'])
     for field in ('name', 'desc'):
         if filters.get(field):
             queryset = queryset.filter(**{f'{field}__icontains': filters[field]})
     return queryset
+
+
+def published_application(application):
+    """正式工作流的画布、语音和上传规则统一取自最新发布版本，草稿只供预览。"""
+    if application.type != 'WORK_FLOW':
+        return application
+    version = application.versions.only('work_flow', 'snapshot').first()
+    if not version:
+        raise ValidationError('工作流尚未发布')
+    app = copy(application)
+    app.work_flow = version.work_flow
+    # 早期发布记录仅含画布，未写入的字段继续采用当时的应用配置。
+    for key in (
+        'name',
+        'desc',
+        'prologue',
+        'example',
+        'dialogue_number',
+        'file_upload_enable',
+        'file_upload_setting',
+        'tts_model_enable',
+        'stt_model_enable',
+        'tts_model_id',
+        'stt_model_id',
+        'tts_type',
+        'tts_model_params_setting',
+        'tts_autoplay',
+        'stt_autosend',
+    ):
+        if key in version.snapshot:
+            setattr(app, key, version.snapshot[key])
+    return app
+
+
+def set_voice_models(application, data, user):
+    """编辑时重新校验变化的语音模型及其使用权限。"""
+    for attr, kind in [('tts_model_id', 'TTS'), ('stt_model_id', 'STT')]:
+        if attr in data and data[attr] != getattr(application, attr):
+            if data[attr]:
+                speech = get_object_or_404(Model, pk=data[attr], model_type=kind)
+                require_access(speech, user, 'MODEL')
+                require_access(speech, application.user, 'MODEL')
+                providers.check_model(speech, kind)
+            setattr(application, attr, data[attr])
+    if application.stt_model_enable and not application.stt_model_id:
+        raise ValidationError('请选择语音识别模型')
+    if application.tts_model_enable and application.tts_type == 'TTS' and not application.tts_model_id:
+        raise ValidationError('请选择语音合成模型')
 
 
 @transaction.atomic
@@ -115,6 +175,11 @@ def save_application(user, data, application=None):
     else:
         # 保存时需要重新读取当前所有者，仅锁定正在修改的应用。
         application = Application.objects.select_related('user').select_for_update(of=('self',)).get(pk=application.pk)
+    if 'folder_id' in data:
+        if application.user_id != user.pk:
+            raise PermissionDenied('只有所有者可以移动应用')
+        validate_folder(user, 'application', data['folder_id'])
+        application.folder_id = data['folder_id']
     if 'model_id' in data and data['model_id'] != application.model_id:
         # 被授权的管理员不能借编辑操作关联其他人的私有模型。
         model = selected_model(data['model_id'], user)
@@ -141,6 +206,10 @@ def save_application(user, data, application=None):
         'stt_model_enable',
         'tts_type',
         'tts_model_params_setting',
+        'tts_autoplay',
+        'stt_autosend',
+        'file_upload_enable',
+        'file_upload_setting',
     ):
         if field in data:
             setattr(application, field, data[field])
@@ -151,18 +220,7 @@ def save_application(user, data, application=None):
         application.dialogue_number = 3 if data['multiple_rounds_dialogue'] else 0
     if 'dialogue_number' in data:
         application.dialogue_number = data['dialogue_number']
-    for attr, kind in [('tts_model_id', 'TTS'), ('stt_model_id', 'STT')]:
-        if attr in data and data[attr] != getattr(application, attr):
-            if data[attr]:
-                speech = get_object_or_404(Model, pk=data[attr], model_type=kind)
-                require_access(speech, user, 'MODEL')
-                require_access(speech, application.user, 'MODEL')
-                providers.check_model(speech, kind)
-            setattr(application, attr, data[attr])
-    if application.stt_model_enable and not application.stt_model_id:
-        raise ValidationError('请选择语音识别模型')
-    if application.tts_model_enable and application.tts_type == 'TTS' and not application.tts_model_id:
-        raise ValidationError('请选择语音合成模型')
+    set_voice_models(application, data, user)
     if (
         application.model_id
         and application.model_params_setting
@@ -268,6 +326,45 @@ def vote(application, chat_id, record_id, status, guest=None):
         )
         record.vote_status = status
         record.save(update_fields=['vote_status', 'updated_at'])
+
+
+@transaction.atomic
+def add_to_dataset(app, user, data):
+    """整批校验会话归属，再一次写入目标文档并建立问题与标注关系。"""
+    document = get_object_or_404(
+        Document.objects.select_for_update(of=('self',)).select_related('dataset'),
+        pk=data['document_id'],
+        dataset_id=data['knowledge_id'],
+    )
+    require_access(document.dataset, user, 'DATASET', 'MANAGE')
+    ids = set(data['chat_ids'])
+    rows = list(
+        ChatRecord.objects.filter(chat__application=app, chat_id__in=ids)
+        .select_for_update(of=('self',))
+        .only('pk', 'chat_id', 'problem_text', 'answer_text')
+        .order_by('chat_id', 'index')[:1001]
+    )
+    if len(rows) > 1000:
+        raise ValidationError('一次最多添加 1000 条问答')
+    if {row.chat_id for row in rows} != ids:
+        raise ValidationError('选择的会话无效或没有问答')
+    if any(not row.answer_text.strip() or len(row.answer_text) > 102400 for row in rows):
+        raise ValidationError('请排除空回答或超过 102400 字的回答')
+    limit = Problem._meta.get_field('content').max_length
+    items = [
+        (
+            document,
+            {'title': row.problem_text[:256], 'content': row.answer_text, 'problem_list': [row.problem_text[:limit]]},
+        )
+        for row in rows
+    ]
+    paragraphs = insert_paragraphs(items, user, start=document.paragraphs.count())
+    relation = ChatRecord.improvements.through
+    relation.objects.bulk_create(
+        [relation(chatrecord=row, paragraph=paragraph) for row, paragraph in zip(rows, paragraphs)]
+    )
+    update_document(document, user)
+    return len(paragraphs)
 
 
 @transaction.atomic

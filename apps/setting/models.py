@@ -32,22 +32,49 @@ class TeamMemberPermission(BaseModel):
     """按资源记录使用和管理权限，撤销成员关系时自动收回授权。"""
 
     class Target(models.TextChoices):
-        """允许共享的两种团队资源。"""
+        """可按团队成员共享的资源。"""
 
         DATASET = 'DATASET', '数据集'
         APPLICATION = 'APPLICATION', '应用'
+        TOOL = 'TOOL', '工具'
+        MODEL = 'MODEL', '模型'
 
     member = models.ForeignKey(TeamMember, related_name='permissions', on_delete=models.CASCADE)
     auth_target_type = models.CharField(max_length=16, choices=Target.choices)
     target = models.UUIDField()
     use = models.BooleanField(default=False)
     manage = models.BooleanField(default=False)
+    follow_role = models.BooleanField(default=False)
 
     class Meta:
         """同一成员在同一资源上仅保留一份授权。"""
 
         constraints = [
             models.UniqueConstraint(fields=['member', 'auth_target_type', 'target'], name='unique_member_resource')
+        ]
+
+
+class Folder(BaseModel):
+    """默认工作区按所有者和资源类型组织目录，根目录由接口虚拟生成。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
+    owner = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
+    source = models.CharField(
+        max_length=16, choices=[('application', '应用'), ('knowledge', '知识库'), ('tool', '工具')]
+    )
+    parent = models.ForeignKey('self', null=True, blank=True, on_delete=models.CASCADE, related_name='children')
+    name = models.CharField(max_length=64)
+    desc = models.CharField(max_length=200, blank=True)
+
+    class Meta:
+        """数据库约束同时覆盖根目录与子目录的同名冲突。"""
+
+        ordering = ('name', 'id')
+        constraints = [
+            models.UniqueConstraint(
+                fields=['owner', 'source', 'name'], condition=models.Q(parent=None), name='unique_root_folder'
+            ),
+            models.UniqueConstraint(fields=['parent', 'name'], name='unique_child_folder'),
         ]
 
 

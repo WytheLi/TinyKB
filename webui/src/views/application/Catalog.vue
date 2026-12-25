@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { AppstoreOutlined, DeleteOutlined, PlayCircleOutlined, PlusOutlined, SettingOutlined } from '@ant-design/icons-vue'
-import { Button, Empty, Input, InputSearch, Modal, Popconfirm, RadioButton, RadioGroup, Spin, Tag, Textarea, Tooltip, message } from 'ant-design-vue'
+import { Button, Empty, Input, InputSearch, Modal, Popconfirm, RadioButton, RadioGroup, Spin, Tag, Textarea, Tooltip, Upload, message } from 'ant-design-vue'
 import { useUserStore } from '@/stores/user'
 import { loadGraph, serialize } from './workflow'
 import { api, mergePage, type Page } from '@/api/workspace'
-import { chatURL, useJob, type Application, type LinkInfo } from '@/api/application'
+import FolderPanel from '@/components/workspace/FolderPanel.vue'
+import { applicationFile, chatURL, useJob, type Application, type LinkInfo } from '@/api/application'
+import { useWorkspaceLabels } from '@/workspaceLabels'
+
+const labelOf = useWorkspaceLabels()
 
 const router = useRouter()
 const session = useUserStore()
@@ -33,11 +37,14 @@ function create() {
   void run(async () => {
     const source = original.value
     const payload: Partial<Application> = { type: kind.value, name: name.value.trim(), desc: desc.value.trim() }
+    if (folderId.value) payload.folder_id = folderId.value
     if (source) {
       const { model_id, dialogue_number, model_setting, model_params_setting, dataset_setting, dataset_id_list, example,
         problem_optimization, problem_optimization_prompt, prologue, tts_model_id, stt_model_id, tts_type,
         tts_model_enable, stt_model_enable, tts_model_params_setting } = source
-      Object.assign(payload, { model_id, dialogue_number, model_setting, model_params_setting, dataset_setting, dataset_id_list,
+      Object.assign(payload, {
+        stt_autosend: source.stt_autosend, tts_autoplay: source.tts_autoplay, file_upload_enable: source.file_upload_enable,
+        file_upload_setting: source.file_upload_setting, model_id, dialogue_number, model_setting, model_params_setting, dataset_setting, dataset_id_list,
         example, problem_optimization, problem_optimization_prompt, prologue, tts_model_id: tts_model_id ?? source.tts_model,
         stt_model_id: stt_model_id ?? source.stt_model, tts_type, tts_model_enable, stt_model_enable, tts_model_params_setting })
     }
@@ -56,6 +63,34 @@ function create() {
 }
 const keyword = ref('')
 const rows = ref<Application[]>([])
+const folder = ref<string[] | null>(null)
+const folderId = ref<string>()
+const visibleRows = computed(() => rows.value.filter(row => folder.value === null || folder.value.includes(row.id)))
+
+/** 上传配置包后提示检查本地模型与资源绑定，避免误用旧系统中的配置。 */
+function importApp(file: File) {
+  void run(async () => {
+    const data = new FormData()
+    data.append('file', file)
+    await api('/application/import', 'POST', data)
+    message.success('已导入应用，请重新绑定本地资源并检查配置')
+    keyword.value = ''
+    await fetchPage(true)
+  })
+  return false
+}
+
+/** 应用配置文件不包含已有的会话、访问令牌或外部服务凭据。 */
+function exportApp(app: Application) {
+  void run(async () => {
+    const file = await applicationFile('/application/' + app.id + '/export', undefined)
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(file)
+    link.download = app.name + '.mk'
+    link.click()
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  })
+}
 const total = ref(0)
 const page = ref(0)
 const more = ref<HTMLElement>()
@@ -66,15 +101,18 @@ let search = ''
 /** 仅在提交搜索后改变分页条件，避免滚动时混入未提交的筛选。 */
 function load(reset = false) {
   if (!reset && rows.value.length >= total.value) return
-  return run(async () => {
+  return run(() => fetchPage(reset))
+}
+
+/** 普通翻页和导入成功后的刷新共用同一查询，避免重复进入操作锁。 */
+async function fetchPage(reset: boolean) {
     const next = reset ? 1 : page.value + 1
     const filter = reset ? keyword.value.trim() : search
-    const result = await api<Page<Application>>('/application/' + next + '/20', 'GET', undefined, { name: filter || undefined })
+    const result = await api<Page<Application>>('/application/' + next + '/20', 'GET', undefined, { name: filter || undefined, folder_id: folderId.value })
     rows.value = mergePage(rows.value, result)
     total.value = result.total
     page.value = result.current
     search = filter
-  })
 }
 
 /** 演示链接与管理员会话分离。 */
@@ -105,16 +143,18 @@ onBeforeUnmount(() => observer?.disconnect())
 
 <template>
   <div class="wk-between">
-    <h1>应用</h1>
+    <h1>{{ labelOf('应用') }}</h1>
     <div class="wk-toolbar">
-      <InputSearch v-model:value="keyword" :disabled="busy" allow-clear placeholder="按名称搜索" style="width: 220px" @search="load(true)" />
-      <Button type="primary" :disabled="busy" @click="openCreation()"><PlusOutlined /> 创建应用</Button>
+      <InputSearch v-model:value="keyword" :disabled="busy" allow-clear :placeholder="labelOf('按名称搜索')" style="width: 220px" @search="load(true)" />
+      <Upload :before-upload="importApp" :show-upload-list="false" accept=".mk,.json" :disabled="busy"><Button :disabled="busy">{{ labelOf('导入应用') }}</Button></Upload>
+      <Button type="primary" :disabled="busy" @click="openCreation()"><PlusOutlined /> {{ labelOf('创建应用') }}</Button>
     </div>
   </div>
+  <FolderPanel source="application" v-model="folder" :resources="rows" @select="folderId = $event; load(true)" @moved="load(true)" />
   <Spin :spinning="busy">
-    <Empty v-if="!rows.length && !busy" :description="search ? '没有匹配的应用' : '暂无应用'" />
+    <Empty v-if="!visibleRows.length && !busy" :description="search ? '没有匹配的应用' : '暂无应用'" />
     <div class="wk-grid">
-      <article v-for="app in rows" :key="app.id" class="wk-panel wk-tile">
+      <article v-for="app in visibleRows" :key="app.id" class="wk-panel wk-tile">
         <RouterLink :to="'/application/' + app.id + '/overview'" class="card-link wk-stack">
           <div class="wk-toolbar wk-title">
             <img v-if="app.icon" :src="app.icon" width="36" height="36" alt="" />
@@ -126,8 +166,9 @@ onBeforeUnmount(() => observer?.disconnect())
         </RouterLink>
         <div class="wk-toolbar">
           <Button type="text" @click="demo(app.id)"><PlayCircleOutlined /> 演示</Button>
-          <Button type="text" @click="router.push('/application/' + app.id + (app.type === 'WORK_FLOW' ? '/workflow' : '/setting'))"><SettingOutlined /> 设置</Button>
+          <Button type="text" @click="router.push('/application/' + app.id + (app.type === 'WORK_FLOW' ? '/workflow' : '/setting'))"><SettingOutlined /> {{ labelOf('设置') }}</Button>
           <Button v-if="app.user_id != null && String(session.user?.id) === String(app.user_id)" type="text" @click="openCreation(app)">复制</Button>
+          <Button type="text" @click="exportApp(app)">导出</Button>
           <Popconfirm :title="'确认删除应用“' + app.name + '”吗？删除后将停止服务。'" @confirm="remove(app.id)">
             <Tooltip title="删除"><Button danger type="text" aria-label="删除应用"><DeleteOutlined /></Button></Tooltip>
           </Popconfirm>

@@ -8,6 +8,23 @@ const keyword = ref('')
 const data = ref<Page<User>>({ records: [], current: 1, size: 10, total: 0 })
 const loading = ref(false)
 const saving = ref(false)
+const selected = ref<User['id'][]>([])
+/** 批量操作沿用单项删除对管理员的保护。 */
+function selectRows(keys: (string | number)[]) {
+  selected.value = keys
+}
+function selectionProps(row: User) {
+  return { disabled: row.role === 'ADMIN' || saving.value }
+}
+async function generatePassword() {
+  const current = draft.value
+  try {
+    const { password } = await api<{password: string}>('/user_manage/password')
+    if (current !== draft.value) return
+    current.password = current.re_password = password
+    message.success('已生成临时密码，点击密码框中的眼睛查看')
+  } catch { return }
+}
 const mode = ref<'新建用户' | '编辑用户' | '重置密码'>()
 const draft = ref(emptyUser())
 let generation = 0
@@ -24,7 +41,10 @@ async function load(current = 1, size = data.value.size) {
   try {
     const result = await api<Page<User>>('/user_manage/' + current + '/' + size, 'GET', undefined,
       { email_or_username: keyword.value.trim() || undefined })
-    if (revision === generation) data.value = result
+    if (revision === generation) {
+      data.value = result
+      selected.value = []
+    }
   } catch { return } finally { if (revision === generation) loading.value = false }
 }
 onMounted(() => load())
@@ -75,10 +95,14 @@ const columns = [
       <h1>用户管理</h1>
       <Space wrap>
         <InputSearch v-model:value="keyword" placeholder="用户名、姓名或邮箱" allow-clear @search="load(1)" />
+        <Popconfirm v-if="selected.length" :title="'删除选中的 ' + selected.length + ' 个账户及关联资源？此操作不可撤销。'"
+          @confirm="change('/user_manage/batch_delete', 'POST', { ids: selected })">
+          <Button danger :disabled="saving">批量删除 ({{ selected.length }})</Button>
+        </Popconfirm>
         <Button type="primary" @click="edit('新建用户')">新建用户</Button>
       </Space>
     </div>
-    <Table row-key="id" :loading="loading" :columns="columns" :data-source="data.records" :scroll="{ x: 900 }"
+    <Table row-key="id" :row-selection="{ selectedRowKeys: selected, onChange: selectRows, getCheckboxProps: selectionProps }" :loading="loading" :columns="columns" :data-source="data.records" :scroll="{ x: 900 }"
       :pagination="{ current: data.current, pageSize: data.size, total: data.total, showSizeChanger: true }"
       @change="page => load(page.current, page.pageSize)">
       <template #bodyCell="{ column, record }">
@@ -107,6 +131,7 @@ const columns = [
           <FormItem label="手机号"><Input v-model:value.trim="draft.phone" :maxlength="32" /></FormItem>
         </template>
         <template v-if="mode !== '编辑用户'">
+          <Button type="link" @click="generatePassword">生成临时密码</Button>
           <FormItem label="临时密码" required><InputPassword v-model:value="draft.password" autocomplete="new-password" /></FormItem>
           <FormItem label="确认密码" required><InputPassword v-model:value="draft.re_password" autocomplete="new-password" /></FormItem>
           <p class="wk-muted">用户下次登录后需要修改临时密码。</p>

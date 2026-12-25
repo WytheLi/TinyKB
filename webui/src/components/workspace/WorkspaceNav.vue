@@ -4,6 +4,9 @@ import { computed, ref, watch } from 'vue'
 import { api } from '@/api/workspace'
 import { useUserStore } from '@/stores/user'
 import { ArrowLeftOutlined } from '@ant-design/icons-vue'
+import { useWorkspaceLabels } from '@/workspaceLabels'
+
+const labelOf = useWorkspaceLabels()
 
 const route = useRoute()
 const session = useUserStore()
@@ -31,14 +34,14 @@ const menus = computed(() => ({
 
 <template>
   <nav class="wk-tabs" aria-label="工作区导航">
-    <h1 v-if="route.meta.detail === 'setting'">数据设置</h1>
+    <h1 v-if="route.meta.detail === 'setting'">{{ labelOf('数据设置') }}</h1>
     <RouterLink v-else :to="route.meta.detail === 'application' ? '/application' : '/dataset'">
-      <ArrowLeftOutlined /> {{ route.meta.detail === 'application' ? '应用列表' : '知识库列表' }}
+      <ArrowLeftOutlined /> {{ labelOf(route.meta.detail === 'application' ? '应用列表' : '知识库列表') }}
     </RouterLink>
     <RouterLink
       v-for="[name, label] in menus[route.meta.detail as 'application' | 'dataset' | 'setting']" :key="name"
       :to="{ name, params: route.params.id ? { id: route.params.id } : {} }"
       :class="{ active: route.name === name || (route.name === 'Paragraph' && name === 'Document') }"
-    >{{ label }}</RouterLink>
+    >{{ labelOf(label) }}</RouterLink>
   </nav>
 </template>

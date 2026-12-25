@@ -59,7 +59,7 @@ class ModelTypesTests(SettingsCase):
 
     def test_typed_catalog(self):
         """同一供应商的各类目录和缓存互不覆盖，所选类型必须与基础模型匹配。"""
-        self.assertEqual(len(providers.ADAPTER_FIELDS), 17)
+        self.assertEqual(len(providers.ADAPTER_FIELDS), 21)
         for kind, name in [
             ('LLM', 'test-chat'),
             ('EMBEDDING', 'test-vector'),

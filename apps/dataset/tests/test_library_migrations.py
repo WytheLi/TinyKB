@@ -74,6 +74,31 @@ class LibraryMigrationTests(TransactionTestCase):
         entries = restored.get_model('embedding', 'Embedding').objects
         self.assertEqual(dict(entries.values_list('pk', 'embedding')), vectors)
 
+    def test_position_and_source_upgrade(self):
+        """旧版序号跨文档累计，新版本按旧展示顺序逐篇归一；带原件时保护回退。"""
+        latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
+        self.addCleanup(self.migrate_to, latest)
+        before = [('dataset', '0005_embedding_and_files')]
+        old = self.migrate_to(before)
+        user = old.get_model('users', 'User').objects.create(username='migrate', email='migrate@example.org')
+        dataset = old.get_model('dataset', 'Dataset').objects.create(user=user, name='手册')
+        previous = {}
+        paragraphs = old.get_model('dataset', 'Paragraph').objects
+        for title in ('文档一', '文档二'):
+            doc = old.get_model('dataset', 'Document').objects.create(dataset=dataset, name=title)
+            for position in (10, 1, 10):
+                paragraphs.create(document=doc, dataset=dataset, position=position, content=str(position), status='1')
+            # 同一毫秒内创建的记录可能有相同时间戳，用旧模型真实查询顺序验证升级结果。
+            previous[doc.pk] = list(paragraphs.filter(document=doc).values_list('pk', flat=True))
+        new = self.migrate_to(latest)
+        for doc in new.get_model('dataset', 'Document').objects.all():
+            rows = new.get_model('dataset', 'Paragraph').objects.filter(document=doc)
+            self.assertEqual(list(rows.values_list('position', 'pk')), list(enumerate(previous[doc.pk])))
+        source = new.get_model('dataset', 'DocumentSource').objects.create(file_name='原文件', size=1, content=b'x')
+        with self.assertRaisesRegex(IrreversibleError, '文档原件'):
+            self.migrate_to(before)
+        source.delete()
+
     def test_embedding_upgrade_and_downgrade(self):
         """旧库升级后默认继续使用本地索引；附件和长段落阻止有损回滚。"""
         latest = MigrationExecutor(connection).loader.graph.leaf_nodes()
@@ -88,7 +113,8 @@ class LibraryMigrationTests(TransactionTestCase):
         part = old.get_model('dataset', 'Paragraph').objects.create(
             dataset=dataset, document=doc, content='旧版内容', status='1'
         )
-        new = self.migrate_to(latest)
+        # 此项专门验证 0005 的回退保护，不能在回退失败后继续拿后续版本的模型操作 0005 表。
+        new = self.migrate_to([('dataset', '0005_embedding_and_files')])
         dataset = new.get_model('dataset', 'Dataset').objects.get(pk=dataset.pk)
         self.assertIsNone(dataset.embedding_mode_id)
         current = new.get_model('dataset', 'Paragraph').objects.get(pk=part.pk)

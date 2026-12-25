@@ -362,3 +362,36 @@ test('日志勾选仅导出指定会话并可关闭自动清理', async ({ page 
   await expect(page.getByText('日志保留时间已更新')).toBeVisible()
   expect(calls.find(c => c.method === 'PUT')?.body).toEqual({ clean_time: 0 })
 })
+
+test('公开对话上传附件并续填工作流表单，分开显示模型思考过程', async ({ page }) => {
+  await workspace(page)
+  const file = { id: 'upload', type: 'document', name: 'guide.txt', size: 5 }
+  await page.route('**/api/application/profile', route => route.fulfill({
+    json: { code: 200, data: { ...app, file_upload_enable: true, file_upload_setting: { maxFiles: 2, fileLimit: 1 } } }
+  }))
+  await page.route('**/api/application/chat_file', route => {
+    expect(route.request().headers().authorization).toBe('JWT visitor')
+    return route.fulfill({ json: { code: 200, data: file } })
+  })
+  const sent: Record<string, unknown>[] = []
+  await page.route('**/api/application/chat_message/chat', route => {
+    sent.push(route.request().postDataJSON())
+    const result = sent.length === 1
+      ? { id: 'one', content: '请选择收件人', reasoning_content: '查阅文档', attachments: [file],
+          form: { node_id: 'form', form_field_list: [{ input_type: 'TextInput', field: 'recipient', label: '收件人', required: true }] } }
+      : { id: 'two', content: '已确认' }
+    return route.fulfill({ contentType: 'text/event-stream', body: 'data: ' + JSON.stringify({ ...result, is_end: true }) + '\n\n' })
+  })
+  await page.goto('/chat/shared')
+  await page.locator('input[type=file]').setInputFiles({ name: 'guide.txt', mimeType: 'text/plain', buffer: Buffer.from('guide') })
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('查看说明')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.getByText('思考过程')).toBeVisible()
+  await page.getByText('思考过程').click()
+  await expect(page.getByText('查阅文档')).toBeVisible()
+  expect(sent[0].document_list).toEqual([{ id: 'upload' }])
+  await page.getByPlaceholder('请输入收件人').fill('小李')
+  await page.getByRole('button', { name: '提交表单' }).click()
+  await expect(page.getByText('已确认')).toBeVisible()
+  expect(sent[1]).toMatchObject({ node_id: 'form', node_data: { recipient: '小李' } })
+})

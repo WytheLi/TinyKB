@@ -1,6 +1,7 @@
 """网页采集任务。Redis 只保存任务进度和资源编号，正文留在数据库中。"""
 
 import logging
+from datetime import timedelta
 from uuid import uuid4
 
 from celery import shared_task
@@ -8,6 +9,7 @@ from django.contrib.auth import get_user_model
 from django.core.cache import cache
 from django.db.models import Count
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework.exceptions import NotFound
 from rest_framework.exceptions import PermissionDenied
 from rest_framework.exceptions import ValidationError
@@ -16,13 +18,16 @@ from apps.setting.access import visible
 from core.exceptions import AppApiException
 from core.permissions import can_use_workspace
 
+from . import files
 from . import processing
 from . import services
 from . import web
 from .models import Dataset
+from .models import Document
+from .models import DocumentSource
+from .processing import JOB_TTL
 
 logger = logging.getLogger(__name__)
-JOB_TTL = 900
 
 
 def job_key(user_id, task_id):
@@ -34,8 +39,10 @@ def enqueue(user, operation, data, dataset_id=None):
     """请求校验通过后入队，消息未送达时清理等待标记。"""
     task_id = str(uuid4())
     key = job_key(user.pk, task_id)
-    cache.set(key, {'status': 'queued'}, JOB_TTL)
+    if operation in processing.OPERATIONS:
+        processing.claim(managed_dataset(user, dataset_id), operation, data, task_id)
     try:
+        cache.set(key, {'status': 'queued'}, JOB_TTL)
         run_web_job.apply_async(
             args=(task_id, str(user.pk), operation, data, str(dataset_id) if dataset_id else None),
             task_id=task_id,
@@ -43,6 +50,7 @@ def enqueue(user, operation, data, dataset_id=None):
             retry=False,
         )
     except Exception as exc:
+        processing.fail(operation, task_id)
         cache.delete(key)
         logger.exception('站点任务入队失败 task_id=%s', task_id)
         raise AppApiException(503, '暂时无法提交任务，请检查任务队列', 503) from exc
@@ -54,7 +62,7 @@ def managed_dataset(user, dataset_id):
     return get_object_or_404(visible(Dataset.objects.all(), user, 'DATASET', 'MANAGE'), pk=dataset_id)
 
 
-def execute_job(user, operation, data, dataset_id):
+def execute_job(user, operation, data, dataset_id, task_id):
     """复用同步接口的采集和事务逻辑，将结果缩减为资源编号。"""
     if operation == 'create':
         dataset = web.create_web(data, user)
@@ -63,12 +71,10 @@ def execute_job(user, operation, data, dataset_id):
     if operation == 'import':
         rows = web.import_urls(dataset, data, user)
         return {'dataset_id': dataset_id, 'documents': [str(row.pk) for row in rows]}
-    if operation in ('reindex', 'generate'):
-        processing.run(dataset, operation, data, user)
+    if operation in processing.OPERATIONS:
+        processing.run(dataset, operation, data, user, task_id)
     elif operation == 'sync':
         web.sync_web(dataset, data['sync_type'], user)
-    elif operation == 'refresh':
-        web.refresh_many(dataset, data['id_list'], user)
     else:
         raise ValidationError('不支持此操作')
     return {}
@@ -85,7 +91,7 @@ def run_web_job(task_id, user_id, operation, data, dataset_id):
         user = get_user_model().objects.filter(pk=user_id).first()
         if not user or not can_use_workspace(user):
             raise PermissionDenied()
-        result = execute_job(user, operation, data, dataset_id)
+        result = execute_job(user, operation, data, dataset_id, task_id)
         state = {'status': 'success', **result}
     except ValidationError as exc:
         detail = exc.detail
@@ -96,7 +102,18 @@ def run_web_job(task_id, user_id, operation, data, dataset_id):
     except Exception:
         logger.exception('文档任务失败 task_id=%s operation=%s', task_id, operation)
         state = {'status': 'failed', 'message': '文档处理失败，请检查资源及操作权限'}
+    if state['status'] == 'failed':
+        processing.fail(operation, task_id)
     cache.set(key, state, JOB_TTL)
+
+
+@shared_task(ignore_result=True)
+def cleanup_sources():
+    """清理失效的排队任务、到期附件及超过两小时仍没有文档引用的原件。"""
+    processing.expire_queued(Document.objects.filter(task_id__isnull=False))
+    files.cleanup()
+    expired = timezone.now() - timedelta(hours=2)
+    DocumentSource.objects.filter(documents=None, created_at__lt=expired).defer('content').delete()
 
 
 def job_status(user, task_id):

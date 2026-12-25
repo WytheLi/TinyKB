@@ -20,7 +20,7 @@ ENTRIES = (
     (endpoints.QWEN, '通义千问 Qwen', CLOUD),
     (endpoints.GLM, '智谱 GLM', CLOUD),
     (endpoints.KIMI, '月之暗面（Kimi）', CLOUD),
-    ('model_anthropic_provider', 'Anthropic', CLOUD),
+    (endpoints.ANTHROPIC, 'Anthropic', CLOUD),
     (endpoints.OPENAI, 'OpenAI', CLOUD),
     (endpoints.OLLAMA, 'Ollama', LOCAL),
     (endpoints.VLLM, 'vLLM', LOCAL),
@@ -32,6 +32,9 @@ ENTRIES = (
     (endpoints.LOCAL, '本地模型', LOCAL),
     (endpoints.XINFERENCE, 'Xinference', LOCAL),
     (endpoints.BAILIAN, '阿里云百炼', CLOUD),
+    (endpoints.SILICON, '硅基流动', CLOUD),
+    (endpoints.REGOLO, 'Regolo', CLOUD),
+    (endpoints.TENCENT_CLOUD, '腾讯云', CLOUD),
 )
 
 

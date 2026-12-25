@@ -1,6 +1,6 @@
 import { api, reportError } from './workspace'
 import { useUserStore } from '@/stores/user'
-import { exportExcel } from '@/request'
+import { exportExcel, request } from '@/request'
 import type { Page } from './workspace'
 
 export interface ImportedDocument {
@@ -13,6 +13,12 @@ export interface ImportedDocument {
 export interface Dataset {
   document_list?: ImportedDocument[]
   embedding_mode_id?: string | null
+  folder_id?: string | null
+  username?: string
+  nick_name?: string
+  can_manage?: boolean
+  file_size_limit?: number
+  file_count_limit?: number
   id: string
   name: string
   desc: string
@@ -25,12 +31,13 @@ export interface Dataset {
   meta: { source_url?: string; selector?: string }
 }
 export interface PreviewParagraph { title: string; content: string; problem_list?: string[] }
-export interface Preview { name: string; content: PreviewParagraph[] }
+export interface Preview { name: string; source_file_id?: string; content: PreviewParagraph[] }
 export interface ApplicationRef { id: string; name: string; desc: string }
 
 /** 只有已保存的数据集使用资源路径，首次导入由后端在同一事务中创建。 */
 export const list = (page: number, size: number, name: string) =>
   api<Page<Dataset>>('/dataset/' + page + '/' + size, 'GET', undefined, { name: name || undefined })
+export const all = () => api<Dataset[]>('/dataset')
 export const getDataset = (id: string) => api<Dataset>('/dataset/' + id)
 export const remove = (id: string) => api<boolean>('/dataset/' + id, 'DELETE')
 export const save = (id: string, body: Partial<Dataset>) => api<Dataset>('/dataset/' + id, 'PUT', body)
@@ -38,10 +45,11 @@ export const applications = (id: string) => api<ApplicationRef[]>('/dataset/' + 
 export const sync = (id: string, sync_type: 'replace' | 'complete') =>
   api<boolean>('/dataset/' + id + '/sync_web', 'PUT', {}, { sync_type, async: 'true' })
 export const patterns = () => api<{key: string; value: string}[]>('/dataset/document/split_pattern')
-export const split = (data: FormData) => api<Preview[]>('/dataset/document/split', 'POST', data)
+export const split = (data: FormData, id = '') =>
+  api<Preview[]>('/dataset' + (id ? '/' + id : '') + '/document/split', 'POST', data)
 export const createWeb = (body: object) => api<Dataset>('/dataset/web', 'POST', { ...body, async: true })
-export const create = (name: string, desc: string, files: Preview[], titleAsProblem = false, embedding_mode_id?: string) =>
-  api<Dataset>('/dataset', 'POST', { name, desc, embedding_mode_id, documents: documents(files, titleAsProblem) })
+export const create = (name: string, desc: string, files: Preview[], titleAsProblem = false, embedding_mode_id?: string, folder_id?: string) =>
+  api<Dataset>('/dataset', 'POST', { name, desc, embedding_mode_id, folder_id, documents: documents(files, titleAsProblem) })
 export const batch = (id: string, files: Preview[], titleAsProblem = false) =>
   api<ImportedDocument[]>('/dataset/' + id + '/document/_bach', 'POST', documents(files, titleAsProblem))
 
@@ -49,6 +57,7 @@ export const batch = (id: string, files: Preview[], titleAsProblem = false) =>
 function documents(files: Preview[], titleAsProblem: boolean) {
   return files.map(file => ({
     name: file.name.trim(),
+    source_file_id: file.source_file_id,
     paragraphs: file.content.map(row => {
       const title = row.title?.trim()
       // 使用编辑后的标题，同时保留已有问题，取消勾选时不污染预览。
@@ -105,17 +114,30 @@ export interface DatasetModel extends NamedResource {
 export const embeddingModels = () => api<DatasetModel[]>('/model', 'GET', undefined, { model_type: 'EMBEDDING' })
 export const generationModels = (id: string) => api<DatasetModel[]>('/dataset/' + id + '/model')
 
-/** 提交整个知识库或已选文档的向量重建任务。 */
-export const rebuild = (id: string, ids?: string[]) =>
-  api<boolean>('/dataset/' + id + (ids ? '/document/batch_refresh' : '/re_embedding'), 'PUT',
-    ids ? { id_list: ids } : undefined, { async: 'true' })
+/** 可取消的长任务只需等待队列确认，文档页负责轮询实际进度。 */
+export async function submitTask(path: string, data?: unknown) {
+  const token = useUserStore().token
+  try {
+    await request(path, { token, method: 'PUT', params: { async: 'true' }, data })
+  } catch (error) {
+    await reportError(error, token)
+    throw error
+  }
+}
 
-/** 整篇文档和手选分段使用不同的后端校验及资源层级。 */
-export function generate(id: string, model_id: string, prompt: string, ids: string[], doc?: string) {
-  const url = '/dataset/' + id + '/document' + (doc ? '/' + doc + '/paragraph' : '') + '/batch_generate_related'
-  return api<boolean>(url, 'PUT', {
-    model_id, prompt, ...(doc ? { paragraph_id_list: ids } : { document_id_list: ids })
-  }, { async: 'true' })
+/** 重建知识库全部向量或指定文档内满足条件的分段。 */
+export const rebuild = (id: string, ids?: string[], state_list?: string[]) =>
+  submitTask('/dataset/' + id + (ids ? '/document/batch_refresh' : '/re_embedding'),
+    ids ? { id_list: ids, state_list } : undefined)
+
+/** 全库、整篇文档和手选分段使用不同的校验与资源层级。 */
+export function generate(id: string, model_id: string, prompt: string, ids: string[], doc?: string, state_list?: string[]) {
+  const root = '/dataset/' + id
+  const options = { model_id, prompt, state_list }
+  if (!ids.length) return submitTask(root + '/generate_related', options)
+  const url = root + '/document' + (doc ? '/' + doc + '/paragraph' : '') + '/batch_generate_related'
+  if (doc) return api<boolean>(url, 'PUT', { ...options, paragraph_id_list: ids }, { async: 'true' })
+  return submitTask(url, { ...options, document_id_list: ids })
 }
 
 export const createQA = (data: FormData) => api<Dataset>('/dataset/qa', 'POST', data)
@@ -124,10 +146,15 @@ export const uploadSheet = (id: string, kind: 'qa' | 'table', data: FormData) =>
 
 /** 模板和导出均通过当前账号的授权请求获取二进制文件。 */
 export async function downloadSheet(name: string, path: string, type?: 'excel' | 'csv') {
-  const token = useUserStore().token
   const suffix = type === 'csv' ? '.csv' : '.xlsx'
+  await downloadFile(name + suffix, path, type)
+}
+
+/** 原件和 ZIP 必须携带工作区令牌下载，不暴露固定公开链接。 */
+export async function downloadFile(name: string, path: string, type?: 'excel' | 'csv') {
+  const token = useUserStore().token
   try {
-    await exportExcel(name + suffix, path, type ? { type } : undefined, { token })
+    await exportExcel(name, path, type ? { type } : undefined, { token })
   } catch (error) { await reportError(error, token) }
 }
 

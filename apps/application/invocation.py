@@ -18,6 +18,7 @@ from rest_framework.renderers import JSONRenderer
 
 from apps.setting import providers
 from apps.setting.access import require_access
+from apps.setting.models import Model
 from core.locks import redis_lock
 from core.response import StandardResponse
 from core.serializers import validated
@@ -40,6 +41,7 @@ from .chat_views import EventStreamRenderer
 from .models import Chat
 from .serializers import ChatSerializer
 from .services import chat_list
+from .services import published_application
 from .views import InvocationView
 from .views import ManagementView
 from .views import allowed_models
@@ -58,15 +60,33 @@ class ClientHistory(InvocationView):
     """当前客户端的历史会话。"""
 
     @extend_schema(tags=['应用会话'], summary='个人对话历史', parameters=PAGE_PARAMETERS, responses=schema.CHAT_PAGE)
-    def get(self, request, application_id, current_page, page_size):
+    def get(self, request, application_id, current_page=None, page_size=None):
         """会话身份来自服务端签发的凭证，忽略调用者指定的用户编号。"""
         app = client_app(request, application_id)
-        chats = chat_list(app, {}).filter(participant=participant(request), is_deleted=False)
+        chats = (
+            chat_list(app, {}).filter(participant=participant(request), is_deleted=False).order_by('-updated_at', 'id')
+        )
         return serialized_list(chats, ChatSerializer, current_page, page_size)
+
+
+class HistoryTitle(serializers.Serializer):
+    """历史会话名称不可为空。"""
+
+    abstract = serializers.CharField(max_length=1024)
 
 
 class ClientDelete(InvocationView):
     """客户端删除不改动管理员需要的用量和日志。"""
+
+    @extend_schema(tags=['应用会话'], summary='重命名个人会话', request=HistoryTitle, responses=ACTION_RESPONSES)
+    def put(self, request, application_id, chat_id):
+        """参与者仅可修改自己的有效会话。"""
+        app = client_app(request, application_id)
+        data = validated(HistoryTitle, request.data)
+        row = get_object_or_404(Chat, application=app, pk=chat_id, participant=participant(request), is_deleted=False)
+        row.abstract = data['abstract']
+        row.save(update_fields=['abstract', 'updated_at'])
+        return StandardResponse(data=True)
 
     @extend_schema(tags=['应用会话'], summary='删除个人历史会话', responses=ACTION_RESPONSES)
     def delete(self, request, application_id, chat_id):
@@ -114,6 +134,8 @@ def completion_stream(events, base):
                 body = {'error': {'message': item['error'], 'type': 'server_error'}}
             else:
                 delta = {'content': item['content']}
+                if item.get('reasoning_content'):
+                    delta['reasoning_content'] = item['reasoning_content']
                 body = {
                     **base,
                     'id': 'chatcmpl-' + item['id'],
@@ -170,6 +192,9 @@ class Completions(InvocationView):
         if rows[-1].get('error'):
             raise ValidationError(rows[-1]['error'])
         answer = ''.join(item['content'] for item in rows)
+        message = {'role': 'assistant', 'content': answer}
+        if reasoning := ''.join(item.get('reasoning_content', '') for item in rows):
+            message['reasoning_content'] = reasoning
         incoming = sum(estimate_tokens(m['content']) for m in messages)
         outgoing = estimate_tokens(answer)
         return JsonResponse(
@@ -177,9 +202,7 @@ class Completions(InvocationView):
                 **base,
                 'object': 'chat.completion',
                 'id': 'chatcmpl-' + rows[0]['id'],
-                'choices': [
-                    {'index': 0, 'message': {'role': 'assistant', 'content': answer}, 'finish_reason': 'stop'}
-                ],
+                'choices': [{'index': 0, 'message': message, 'finish_reason': 'stop'}],
                 'usage': {
                     'prompt_tokens': incoming,
                     'completion_tokens': outgoing,
@@ -218,11 +241,12 @@ class Demo(serializers.Serializer):
 def voice_model(app, kind):
     """语音开关、模型状态和当前可见性必须同时满足。"""
     if kind == 'TTS':
-        enabled, model = app.tts_model_enable and app.tts_type == 'TTS', app.tts_model
+        enabled, model_id = app.tts_model_enable and app.tts_type == 'TTS', app.tts_model_id
     else:
-        enabled, model = app.stt_model_enable, app.stt_model
-    if not enabled or not model:
+        enabled, model_id = app.stt_model_enable, app.stt_model_id
+    if not enabled or not model_id:
         raise ValidationError('应用未启用该语音模型')
+    model = get_object_or_404(Model, pk=model_id, model_type=kind)
     require_access(model, app.user, 'MODEL')
     providers.check_model(model, kind)
     return model
@@ -243,7 +267,7 @@ class SpeechToText(InvocationView):
     @extend_schema(tags=['应用语音'], summary='语音识别', request=Recording, responses=TEXT_RESPONSES)
     def post(self, request, application_id):
         """只调用应用绑定模型。"""
-        model = voice_model(application_for(request, application_id), 'STT')
+        model = voice_model(published_application(application_for(request, application_id)), 'STT')
         upload = validated(Recording, request.data)['file']
         return StandardResponse(data=providers.speech_to_text(model, upload.read(), upload.name))
 
@@ -256,7 +280,7 @@ class TextToSpeech(InvocationView):
     )
     def post(self, request, application_id):
         """访客不可覆盖语音凭据和模型设置。"""
-        app = application_for(request, application_id)
+        app = published_application(application_for(request, application_id))
         return audio(voice_model(app, 'TTS'), validated(Text, request.data)['text'], app.tts_model_params_setting)
 
 

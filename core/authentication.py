@@ -52,7 +52,12 @@ class JWTTokenAuthentication(TokenAuthentication):
         """临时密码会话只能读本人资料、更新密码或退出，不能绕过首登页访问业务接口。"""
         session = super().authenticate(request)
         if session and session[0].must_change_password:
-            allowed = {'user:profile', 'user:initial_password', 'user:logout'}
+            # 只开放首登改密必需的操作，两个入口按完整命名空间匹配。
+            allowed = {
+                f'{namespace}:{action}'
+                for namespace in ('user', 'management')
+                for action in ('profile', 'profile_alias', 'initial_password', 'logout')
+            }
             if getattr(request.resolver_match, 'view_name', None) not in allowed:
                 raise PermissionDenied('请先修改初始密码')
         return session

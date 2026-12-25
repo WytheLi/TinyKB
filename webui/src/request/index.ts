@@ -114,15 +114,16 @@ export function del<T>(path: string, params?: Query, data?: unknown, state?: Opt
   return request<T>(path, { method: 'DELETE', params, data, ...options(state) })
 }
 
-/** 下载 Excel 原始二进制内容，不将接口错误或 HTML 页面保存为表格。 */
-export function exportExcel(fileName: string, path: string, params?: Query, state?: Options | Loading) {
+/** 兼容现有导出入口，下载附件时复用鉴权和业务错误处理。 */
+export const exportExcel = downloadFile
+export function downloadFile(fileName: string, path: string, params?: Query, state?: Options | Loading) {
   const config = options(state)
   return withLoading(config.loading, async () => {
     const response = await send(path, { ...config, params }, '*/*')
     const contentType = response.headers.get('Content-Type') || ''
-    if (!response.ok || /json|text\/html/i.test(contentType)) {
+    if (!response.ok || (/json|text\/html/i.test(contentType) && !response.headers.get('Content-Disposition')?.startsWith('attachment'))) {
       await parseResult(response)
-      throw new ApiError('未收到表格文件', response.status)
+      throw new ApiError('未收到下载文件', response.status)
     }
     const link = document.createElement('a')
     link.download = fileName

@@ -13,7 +13,7 @@ const query = ref('')
 const mode = ref<'embedding' | 'keywords' | 'blend'>('embedding')
 const similarity = ref(60)
 const top = ref(5)
-const results = ref<Paragraph[]>([])
+const results = ref<(Paragraph & { position?: number })[]>([])
 const lastQuery = ref('')
 const details = ref<InstanceType<typeof ParagraphDialog>>()
 const { busy, run } = useJob()
@@ -76,7 +76,7 @@ function onEnter(event: KeyboardEvent) {
             <Tag color="cyan">{{ (item.similarity * 100).toFixed(2) }}%</Tag>
           </div>
           <p class="wk-text">{{ item.content }}</p>
-          <span class="wk-muted">{{ item.dataset_name }} / {{ item.document_name }}</span>
+          <span class="wk-muted">{{ item.dataset_name }} / {{ item.document_name }}<template v-if="item.position"> / 第 {{ item.position }} 段</template></span>
         </button>
       </div>
     </template>

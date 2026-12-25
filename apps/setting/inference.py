@@ -1,5 +1,6 @@
 """非对话推理及云 SDK 适配。凭据仅在实际调用时传递，日志和响应不包含上游错误。"""
 
+import base64
 import json
 import math
 from functools import lru_cache
@@ -16,6 +17,7 @@ from core.exceptions import AppApiException
 
 from . import endpoints as ep
 from . import speech
+from .capabilities import AZURE
 from .capabilities import WENXIN
 
 SPEECH_URLS = speech.URLS
@@ -40,7 +42,18 @@ def protected(function):
 
 def request(model, credentials, path, body, *, content_type='application/json', binary=False):
     """仅连接部署者指定的固定根地址，不跟随重定向，限制推理响应的大小。"""
-    if model.provider == WENXIN:
+    headers = {'Content-Type': content_type, **ep.bearer(credentials.get('api_key'))}
+    if model.provider == AZURE:
+        from urllib.parse import quote
+        from urllib.parse import urlencode
+
+        from .providers import azure_host
+
+        host, plain = azure_host(credentials['api_base']), False
+        prefix = '/openai/deployments/' + quote(credentials['deployment_name'], safe='')
+        path += '?' + urlencode({'api-version': credentials.get('api_version', settings.AZURE_OPENAI_API_VERSION)})
+        headers = {'Content-Type': content_type, 'api-key': credentials['api_key']}
+    elif model.provider == WENXIN:
         host, prefix, plain = 'qianfan.baidubce.com', '/v2', False
     else:
         url = ep.service_url(model.provider, credentials.get('api_base'))
@@ -48,7 +61,6 @@ def request(model, credentials, path, body, *, content_type='application/json', 
         if model.provider in ep.SELF_HOSTED:
             prefix += '/v1'
     connection = (HTTPConnection if plain else HTTPSConnection)(host, timeout=90)
-    headers = {'Content-Type': content_type, **ep.bearer(credentials.get('api_key'))}
     try:
         raw = body if isinstance(body, bytes) else json.dumps(body).encode()
         connection.request('POST', prefix + path, raw, headers)
@@ -91,12 +103,12 @@ def bedrock(keys):
     )
 
 
-def hunyuan(keys):
+def hunyuan(keys, region=''):
     """构造当前用户独享的混元调用客户端。"""
     from tencentcloud.common.credential import Credential
     from tencentcloud.hunyuan.v20230901.hunyuan_client import HunyuanClient
 
-    return HunyuanClient(Credential(keys['hunyuan_secret_id'], keys['hunyuan_secret_key']), '')
+    return HunyuanClient(Credential(keys['hunyuan_secret_id'], keys['hunyuan_secret_key']), region)
 
 
 def cloud_chat(provider, name, keys, messages, params):
@@ -175,6 +187,9 @@ def sdk_vectors(model, keys, texts, query):
         result = TextEmbedding.call(model=name, input=texts, api_key=keys['dashscope_api_key'])
         ordered = sorted(result.output['embeddings'], key=lambda row: row['text_index'])
         return [row['embedding'] for row in ordered]
+    if model.provider == ep.GEMINI:
+        # Gemini 原生目录的资源名带 models/ 前缀，兼容协议只接收模型 ID。
+        name = name.removeprefix('models/')
     body = {'model': name, 'input': texts}
     rows = request(model, keys, '/embeddings', body)['data']
     if all('index' in row for row in rows):
@@ -186,9 +201,14 @@ def sdk_vectors(model, keys, texts, query):
 
 @protected
 def embed(model, keys, texts, *, query=False):
-    """分批请求，拒绝维数、数量或数值异常的向量，防止破坏既有索引。"""
+    """仅允许向量模型直接用于知识库索引和查询。"""
     if model.model_type != 'EMBEDDING':
         raise ValidationError('请选择向量模型')
+    return _vectors(model, keys, texts, query)
+
+
+def _vectors(model, keys, texts, query=False):
+    """分批请求，拒绝维数、数量或数值异常的向量，防止破坏索引或重排顺序。"""
     if not texts:
         return []
     if model.provider == ep.LOCAL:
@@ -203,6 +223,7 @@ def embed(model, keys, texts, *, query=False):
             if len(items) != len(batch):
                 raise ValueError('缺失向量')
             vectors.extend(items)
+    vectors = [[float(value) for value in row] for row in vectors]
     dimensions = len(vectors[0])
     if (
         not dimensions
@@ -211,6 +232,16 @@ def embed(model, keys, texts, *, query=False):
     ):
         raise ValueError('向量格式无效')
     return vectors
+
+
+def ollama_scores(model, keys, query, texts):
+    """Ollama 使用同一向量模型批量编码问题和文档，按余弦相似度重排。"""
+    question, *documents = _vectors(model, keys, [query, *texts])
+    norm = math.hypot(*question)
+    for vector in documents:
+        # 零向量没有方向，按相关性为零处理。
+        scale = norm * math.hypot(*vector)
+        yield sum(a * b for a, b in zip(question, vector)) / scale if scale else 0.0
 
 
 @protected
@@ -226,6 +257,9 @@ def rerank(model, keys, query, documents, top_n):
         encoder = local_model(local_path(model.model_name), 'RERANKER')
         scores = encoder.predict([(query, item) for item in texts])
         rows = [{'index': index, 'relevance_score': float(value)} for index, value in enumerate(scores)]
+    elif model.provider == ep.OLLAMA:
+        scores = ollama_scores(model, keys, query, texts)
+        rows = [{'index': index, 'relevance_score': value} for index, value in enumerate(scores)]
     elif model.provider == ep.BAILIAN:
         from dashscope import TextReRank
 
@@ -259,6 +293,15 @@ def transcribe(model, keys, audio, filename):
         raise ValidationError('不支持的录音格式')
     if model.provider in (ep.SPARK, ep.VOLC, ep.BAILIAN):
         return speech.transcribe(model, keys, audio, suffix)
+    if model.provider == ep.GEMINI:
+        # Gemini 使用多模态对话转录，不向语音文件上传接口发送请求。
+        data = base64.b64encode(audio).decode('ascii')
+        content = [
+            {'type': 'text', 'text': '请按原语言逐字转录音频，仅输出原文。'},
+            {'type': 'input_audio', 'input_audio': {'data': data, 'format': suffix}},
+        ]
+        body = {'model': model.model_name.removeprefix('models/'), 'messages': [{'role': 'user', 'content': content}]}
+        return request(model, keys, '/chat/completions', body)['choices'][0]['message']['content']
     boundary = uuid4().hex
     header = (
         f'--{boundary}\r\nContent-Disposition: form-data; name="model"\r\n\r\n{model.model_name}\r\n'

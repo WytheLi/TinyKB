@@ -127,11 +127,11 @@ class MembersTests(SettingsCase):
             {'target_id': str(item.pk), 'type': 'DATASET', 'operate': {'USE': True, 'MANAGE': False}}
             for item in resources
         ]
-        # 角色、成员、两类资源、授权各读一次，另有事务边界和一次批量插入。
-        with self.assertNumQueries(8):
+        # 角色、成员、四类资源联合查询、授权各读一次，另有事务边界和一次批量插入。
+        with self.assertNumQueries(7):
             response = self.client.put(endpoint, {'team_member_permission_list': grants}, format='json')
         self.assertEqual(response.status_code, 200, response.content)
-        with self.assertNumQueries(5):
+        with self.assertNumQueries(4):
             matrix = self.client.get(endpoint).json()['data']
         self.assertEqual(response.json()['data'], matrix)
         self.assertEqual(len(matrix['APPLICATION']), 5)

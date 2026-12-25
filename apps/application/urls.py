@@ -2,8 +2,10 @@
 
 from django.urls import path
 
+from . import attachments
 from . import chat_views
 from . import invocation
+from . import portable
 from . import views
 from . import workflow_views as workflow
 
@@ -17,6 +19,28 @@ STATS = APP + '/statistics/'
 PAGE = '/<int:current_page>/<int:page_size>'
 
 urlpatterns = [
+    path('application/import', portable.ApplicationImport.as_view(), name='import'),
+    path(APP + '/export', portable.ApplicationExport.as_view(), name='export'),
+    path('application/chat_file', attachments.ChatUpload.as_view(), name='chat_file_upload'),
+    path('application/chat_file/<uuid:file_id>', attachments.ChatDownload.as_view(), name='chat_file_download'),
+    path('chat_message/<uuid:chat_id>', chat_views.Message.as_view(schema=None)),
+    path(APP + '/open', chat_views.ChatOpen.as_view(schema=None)),
+    path(APP + '/add_knowledge', chat_views.AddKnowledge.as_view(), name='add_knowledge'),
+    path(APP + '/application_stats', chat_views.Statistics.as_view(trend=True, schema=None)),
+    path(
+        RECORD + '/knowledge/<uuid:dataset_id>/document/<uuid:document_id>/improve',
+        chat_views.Improve.as_view(schema=None),
+    ),
+    path(
+        RECORD + '/knowledge/<uuid:dataset_id>/document/<uuid:document_id>/paragraph/<uuid:paragraph_id>/improve',
+        chat_views.DeleteImprovement.as_view(schema=None),
+    ),
+    path(APP + '/application_key', views.Keys.as_view(schema=None)),
+    path(APP + '/application_key/<uuid:api_key_id>', views.KeyDetail.as_view(schema=None)),
+    path(APP + '/application_version', workflow.Versions.as_view(schema=None)),
+    path(APP + '/application_version' + PAGE, workflow.VersionPage.as_view(schema=None)),
+    path(APP + '/application_version/<uuid:work_flow_version_id>', workflow.Snapshot.as_view(schema=None)),
+    path(RECORDS, chat_views.Records.as_view(schema=None)),
     path('application/chat_workflow/open', workflow.PreviewFlow.as_view(), name='preview_flow'),
     path(APP + '/publish', workflow.Publish.as_view(), name='publish'),
     path(APP + '/work_flow_version', workflow.Versions.as_view(), name='versions'),

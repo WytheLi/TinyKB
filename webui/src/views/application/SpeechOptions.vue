@@ -31,6 +31,7 @@ watch(() => [props.settings.stt_model_enable, props.settings.tts_model_enable, p
       <Switch v-model:checked="settings.stt_model_enable" aria-label="语音输入" />
       <Select v-if="settings.stt_model_enable" style="flex:1" :loading="loading" :value="settings.stt_model_id || undefined"
         :options="stt" placeholder="请选择语音识别模型" @change="settings.stt_model_id = String($event)" />
+      <label v-if="settings.stt_model_enable"><Switch v-model:checked="settings.stt_autosend" /> 识别后自动发送</label>
     </div>
   </FormItem>
   <FormItem label="语音播放">
@@ -41,6 +42,7 @@ watch(() => [props.settings.stt_model_enable, props.settings.tts_model_enable, p
           <RadioButton value="BROWSER">浏览器</RadioButton>
           <RadioButton value="TTS">语音模型</RadioButton>
         </RadioGroup>
+        <label v-if="settings.tts_model_enable"><Switch v-model:checked="settings.tts_autoplay" /> 自动播放</label>
       </div>
       <div v-if="settings.tts_model_enable && settings.tts_type === 'TTS'" class="wk-toolbar">
         <Select style="flex:1" :value="settings.tts_model_id || undefined" :options="tts" :loading="loading"

@@ -9,7 +9,9 @@ import { Button, Drawer, Empty, Input, Modal, Spin, Switch, Tooltip, message } f
 import {
   ApartmentOutlined, ArrowLeftOutlined, BranchesOutlined, CodeOutlined, CopyOutlined, DatabaseOutlined, DeleteOutlined,
   FieldTimeOutlined, FunctionOutlined, HistoryOutlined, MessageOutlined, PlayCircleOutlined, PlusOutlined,
-  RedoOutlined, RobotOutlined, SearchOutlined, SettingOutlined, UndoOutlined
+  RedoOutlined, RobotOutlined, SearchOutlined, SettingOutlined, UndoOutlined,
+  AudioOutlined, FileTextOutlined, FormOutlined, PictureOutlined, SoundOutlined, ApiOutlined,
+  AppstoreOutlined, EditOutlined, EyeOutlined, PartitionOutlined
 } from '@ant-design/icons-vue'
 import { api } from '@/api/workspace'
 import { useJob, type AppInput, type Application } from '@/api/application'
@@ -26,7 +28,10 @@ interface Version { id: string; name: string; update_time: string; create_time: 
 const icons = {
   'base-node': SettingOutlined, 'start-node': PlayCircleOutlined, 'ai-chat-node': RobotOutlined,
   'search-dataset-node': DatabaseOutlined, 'question-node': SearchOutlined, 'condition-node': BranchesOutlined,
-  'reranker-node': ApartmentOutlined, 'reply-node': MessageOutlined, 'function-node': CodeOutlined, 'function-lib-node': FunctionOutlined
+  'reranker-node': ApartmentOutlined, 'reply-node': MessageOutlined, 'function-node': CodeOutlined, 'function-lib-node': FunctionOutlined,
+  'form-node': FormOutlined, 'variable-assign-node': EditOutlined, 'application-node': AppstoreOutlined,
+  'image-understand-node': EyeOutlined, 'image-generate-node': PictureOutlined, 'document-extract-node': FileTextOutlined,
+  'speech-to-text-node': AudioOutlined, 'text-to-speech-node': SoundOutlined, 'mcp-node': ApiOutlined
 }
 const id = String(useRoute().params.id)
 const path = '/application/' + id
@@ -53,6 +58,8 @@ const persisted = ref('')
 // 查看历史时仍用暂存的草稿判断是否有未保存的编辑。
 const dirty = computed(() => !!app.value && JSON.stringify(serialize(historyGraph.value ?? graph)) !== persisted.value)
 const port = ref('')
+const filter = ref('')
+const filteredPalette = computed(() => palette.filter(kind => (kinds[kind] + kind).toLowerCase().includes(filter.value.toLowerCase())))
 let autoTimer: number
 let dragging: Kind | undefined
 let copied: Step | undefined
@@ -142,6 +149,25 @@ function removeBranch(branchId: string) {
   port.value = ''
 }
 
+/** 从左到右按依赖层级排布，孤立节点和基本信息也保留在画布中。 */
+function arrange() {
+  snapshot()
+  const remaining = new Set(graph.nodes.map(n => n.id))
+  let column = 0
+  while (remaining.size) {
+    const ready = graph.nodes.filter(n => remaining.has(n.id) && !graph.edges.some(e => e.target === n.id && remaining.has(e.source)))
+    if (!ready.length) break
+    let y = 40
+    for (const n of ready) {
+      n.position = { x: 40 + column * 335, y }
+      y += 160 + Math.max(0, (n.data?.props.node_data.branch?.length || 1) - 1) * 32
+      remaining.delete(n.id)
+    }
+    column++
+  }
+  void nextTick(() => store.fitView({ padding: 0.2, maxZoom: 1 }))
+}
+
 /** 单击节点库时默认接到当前节点，拖放时按鼠标在画布上的真实位置创建。 */
 function add(kind: Kind, position?: { x: number; y: number }, duplicate?: Step) {
   if (historyId.value || !app.value) return
@@ -196,6 +222,8 @@ function debug() {
     name: info.node_data.name, prologue: info.node_data.prologue, type: 'WORK_FLOW', work_flow: serialize(graph),
     icon: app.value?.icon, tts_model_enable: info.node_data.tts_model_enable, tts_type: info.node_data.tts_type,
     stt_model_enable: info.node_data.stt_model_enable,
+    file_upload_enable: info.node_data.file_upload_enable, file_upload_setting: info.node_data.file_upload_setting,
+    stt_autosend: info.node_data.stt_autosend, tts_autoplay: info.node_data.tts_autoplay,
     user_input_field_list: info.user_input_field_list, api_input_field_list: info.api_input_field_list
   }
   previewOpen.value = true
@@ -294,6 +322,7 @@ onBeforeUnmount(() => {
         <Tooltip title="每 15 秒保存一次有改动的草稿"><label>自动保存 <Switch size="small" v-model:checked="auto" @change="auto && save(false,true)" /></label></Tooltip>
         <Button :disabled="!previous.length" title="撤销" @click="travel(false)"><UndoOutlined /></Button>
         <Button :disabled="!forward.length" title="恢复" @click="travel(true)"><RedoOutlined /></Button>
+        <Button :disabled="!app" title="自动布局" @click="arrange"><PartitionOutlined /></Button>
         <Button :disabled="!app || busy" @click="save()">保存草稿</Button>
       </template>
       <template v-else>
@@ -307,7 +336,8 @@ onBeforeUnmount(() => {
     <section class="board" :class="{ inspect: selected && !historyId }">
       <aside v-if="!historyId" class="palette">
         <strong>添加节点</strong>
-        <Button v-for="kind in palette" :key="kind" draggable="true" @dragstart="dragging = kind"
+        <Input v-model:value="filter" placeholder="搜索节点" allow-clear />
+        <Button v-for="kind in filteredPalette" :key="kind" draggable="true" @dragstart="dragging = kind"
           @dragend="dragging = undefined" @click="add(kind)">
           <component :is="icons[kind]" /> {{ kinds[kind] }}
         </Button>
@@ -379,7 +409,7 @@ header,.version { display:flex; align-items:center; gap:10px; flex-wrap:wrap; pa
 .canvas { position:relative }
 aside { background:white; overflow-y:auto; padding:16px; border-right:1px solid #dde9e8 }
 .palette { width:174px; display:flex; flex-direction:column; gap:10px }
-.palette button { text-align:left }
+.palette button { text-align:left; flex-shrink:0 }
 .inspector { width:min(400px,90vw); border-left:1px solid #dde9e8 }
 .node { width:244px; padding:14px 18px; background:white; border:2px solid #dce7ec; border-radius:14px; box-shadow:0 5px 12px #304c6a0c }
 .node.chosen { border-color:#147567 }

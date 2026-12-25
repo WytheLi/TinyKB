@@ -118,9 +118,8 @@ class DatasetUpgradeTests(APITestCase):
         self.assertEqual(Document.objects.get(pk=added[0]['id']).paragraphs.get().content, text)
         self.assertEqual(len(load_workbook(BytesIO(self.client.get(self.root + '/export').content)).worksheets), 3)
 
-    @patch('apps.dataset.processing.redis_lock')
     @patch('apps.setting.providers.complete', return_value='如何操作？\n如何操作？\n需要准备什么？')
-    def test_generation_and_batch_associations(self, complete, lock):
+    def test_generation_and_batch_associations(self, complete):
         """生成问题按行去重，批量关联不得跨库或跨文档，索引重建保留关联。"""
         doc = create_document(
             self.dataset, {'name': '材料', 'paragraphs': [{'content': '第一步'}, {'content': '第二步'}]}

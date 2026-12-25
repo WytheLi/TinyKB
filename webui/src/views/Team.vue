@@ -18,12 +18,12 @@ const results = ref<Person[]>()
 const chosen = ref<Person[]>([])
 const member = ref<Member>()
 const kind = ref<Kind>('DATASET')
-const grants = ref<Matrix>({ DATASET: [], APPLICATION: [] })
-const tabs: Record<Kind, string> = { DATASET: '数据集', APPLICATION: '应用' }
+const grants = ref<Matrix>({ DATASET: [], APPLICATION: [], TOOL: [], MODEL: [] })
+const tabs: Record<Kind, string> = { DATASET: '数据集', APPLICATION: '应用', TOOL: '工具', MODEL: '模型' }
 const operations: Record<Operation, string> = { MANAGE: '管理', USE: '查看' }
 const resourceFilter = ref('')
 // 批量操作只作用于筛选结果，提交时保留另一标签和隐藏资源的勾选状态。
-const current = computed(() => grants.value[kind.value].filter(row =>
+const current = computed(() => (grants.value[kind.value] || []).filter(row =>
   row.name.toLowerCase().includes(resourceFilter.value.trim().toLowerCase())))
 const savedGrants = ref('')
 
@@ -87,6 +87,7 @@ function loadPermissions(row: Member) {
 /** 管理包含使用，取消使用时同步收回管理权限。 */
 function toggle(items: Grant[], key: Operation, checked: boolean) {
   for (const item of items) {
+    if (item.follow_role) item.follow_role = false
     item.operate[key] = checked
     if (key === 'MANAGE' && checked) item.operate.USE = true
     if (key === 'USE' && !checked) item.operate.MANAGE = false
@@ -96,7 +97,7 @@ function applyGrants() {
   const id = member.value?.id
   if (!id) return
   void run(async () => {
-    grants.value = await updatePermissions(id, [...grants.value.DATASET, ...grants.value.APPLICATION])
+    grants.value = await updatePermissions(id, Object.values(grants.value).flat())
     savedGrants.value = JSON.stringify(grants.value)
     message.success('权限已更新')
   })
@@ -159,11 +160,13 @@ function applyGrants() {
             :checked="current.every(item => item.operate[op])"
             :indeterminate="current.some(item => item.operate[op]) && !current.every(item => item.operate[op])"
             @change="toggle(current, op, $event.target.checked)">{{ label }}</Checkbox>
+          <span>跟随角色</span>
         </div>
         <div v-for="row in current" :key="row.id" class="grant">
           <span>{{ row.name }}</span>
           <Checkbox v-for="(label, op) in operations" :key="op" :aria-label="row.name + label" :checked="row.operate[op]"
             :disabled="member?.id === 'root'" @change="toggle([row], op, $event.target.checked)" />
+          <Checkbox v-model:checked="row.follow_role" :aria-label="row.name + '跟随角色'" :disabled="member.id === 'root'" />
         </div>
       </template>
       <footer class="permission-actions">
@@ -180,7 +183,7 @@ function applyGrants() {
 
 <style scoped>
 .wk-toolbar { margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }
-.grant { display: grid; grid-template-columns: minmax(0,1fr) 76px 76px; border-bottom: 1px solid #eef1f3; padding: 14px 8px; overflow-wrap: anywhere; }
+.grant { display: grid; grid-template-columns: minmax(0,1fr) 76px 76px 90px; border-bottom: 1px solid #eef1f3; padding: 14px 8px; overflow-wrap: anywhere; }
 .heading { position: sticky; z-index: 1; top: 0; background: #f6f9f8; }
 .team-grid { display: grid; grid-template-columns: minmax(240px, 28%) minmax(0, 1fr); gap: 28px; }
 .members, .permissions { max-height: 65vh; overflow: auto; }

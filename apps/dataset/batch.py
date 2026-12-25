@@ -3,6 +3,7 @@
 from itertools import batched
 
 from django.db import transaction
+from django.db.models import F
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -16,6 +17,7 @@ from .models import Paragraph
 from .models import Problem
 from .models import ProblemParagraphMapping
 from .models import Type
+from .services import normalize_positions
 from .services import resolve_problems
 from .services import update_document
 
@@ -41,7 +43,24 @@ def delete_paragraphs(document, ids, user):
     """只在整个批次删除后重算一次文档字数。"""
     document = get_object_or_404(Document.objects.select_for_update(), pk=document.pk, dataset_id=document.dataset_id)
     delete_rows(document.paragraphs.all(), ids)
+    normalize_positions(document)
     update_document(document, user)
+
+
+@transaction.atomic
+def adjust_position(document, data, user):
+    """按文档加锁，只移动本篇文档中受影响的区间。"""
+    document = get_object_or_404(Document.objects.select_for_update(), pk=document.pk, dataset_id=document.dataset_id)
+    rows = document.paragraphs.all()
+    item = get_object_or_404(rows, pk=data['paragraph_id'])
+    target = data['new_position'] - 1
+    if target >= rows.count():
+        raise ValidationError('段落位置超出文档范围')
+    if target < item.position:
+        rows.filter(position__gte=target, position__lt=item.position).update(position=F('position') + 1)
+    elif target > item.position:
+        rows.filter(position__gt=item.position, position__lte=target).update(position=F('position') - 1)
+    rows.filter(pk=item.pk).update(position=target, updated_at=timezone.now(), updated_by=user)
 
 
 @transaction.atomic
@@ -84,7 +103,8 @@ def move_documents(source, target, ids, user):
         raise ValidationError('请选择其他目标知识库')
     locked = {row.pk: row for row in selected(Dataset.objects.all(), [source.pk, target.pk])}
     source, target = locked[source.pk], locked[target.pk]
-    selected(source.documents.all(), ids)
+    if any(row.task_id for row in selected(source.documents.all(), ids)):
+        raise ValidationError('请在文档任务完成或取消后再迁移')
     paragraphs = Paragraph.objects.filter(dataset=source, document_id__in=ids)
     move_problems(paragraphs, target, user)
     paragraphs.update(dataset=target, updated_at=timezone.now(), updated_by=user)
@@ -104,13 +124,22 @@ def move_paragraphs(source, target, ids, user):
         raise ValidationError('请选择其他目标文档')
     expected = {source.pk: source.dataset_id, target.pk: target.dataset_id}
     docs = selected(Document.objects.all(), expected)
+    if any(doc.task_id for doc in docs):
+        raise ValidationError('请在文档任务完成或取消后再迁移')
     if any(doc.dataset_id != expected[doc.pk] for doc in docs):
         raise ValidationError('文档已迁移，请刷新后重试')
     selected(source.paragraphs.all(), ids)
     paragraphs = source.paragraphs.filter(pk__in=ids)
     if source.dataset_id != target.dataset_id:
         move_problems(paragraphs, target.dataset, user)
+    # 迁入段落按原有顺序置顶，原文档和目标文档各自保持连续序号。
+    ordered_ids = list(paragraphs.values_list('pk', flat=True))
+    target.paragraphs.update(position=F('position') + len(ordered_ids))
     paragraphs.update(dataset_id=target.dataset_id, document=target, updated_at=timezone.now(), updated_by=user)
+    Paragraph.objects.bulk_update(
+        [Paragraph(pk=pk, position=index) for index, pk in enumerate(ordered_ids)], ['position'], batch_size=500
+    )
+    normalize_positions(source)
     if source.dataset_id != target.dataset_id and source.dataset.embedding_mode_id != target.dataset.embedding_mode_id:
         reindex(target.paragraphs.filter(pk__in=ids).select_for_update().order_by('pk'))
     for doc in docs:

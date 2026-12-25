@@ -4,8 +4,8 @@ from uuid import uuid4
 
 from django.conf import settings
 from django.db import models
-from django.db.models import Q
 
+from apps.setting.access import visible
 from core.models import BaseModel
 
 
@@ -22,11 +22,18 @@ class FunctionLib(BaseModel):
         max_length=10, choices=[('PUBLIC', '公开'), ('PRIVATE', '私有')], default='PRIVATE'
     )
     is_active = models.BooleanField(default=True)
+    folder = models.ForeignKey('setting.Folder', null=True, blank=True, on_delete=models.SET_NULL)
+    init_field_list = models.JSONField(default=list, blank=True)
+    init_params = models.TextField(blank=True)
+    icon = models.TextField(blank=True)
+    label = models.CharField(max_length=128, blank=True)
+    template_id = models.UUIDField(null=True, blank=True)
+    tool_type = models.CharField(max_length=16, choices=[('CUSTOM', '自定义'), ('INTERNAL', '内置')], default='CUSTOM')
 
     @classmethod
     def visible(cls, user):
         """所有接口与执行器复用同一范围，停用账户的公开函数不可调用。"""
-        return cls.objects.filter(Q(user=user) | Q(permission_type='PUBLIC', user__is_active=True))
+        return visible(cls.objects.all(), user, 'TOOL')
 
     class Meta:
         """新建的函数排在前面。"""

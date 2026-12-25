@@ -8,6 +8,8 @@ from .base import *  # noqa: F403, F401
 DATABASES = {'default': {'ENGINE': 'django.db.backends.sqlite3', 'NAME': ':memory:'}}
 EMAIL_BACKEND = 'django.core.mail.backends.locmem.EmailBackend'
 ALLOW_REGISTRATION = True
+LOGIN_CAPTCHA = False
+MCP_SERVERS = {}
 # 回归测试不加载生产权重，不调用真实供应商。
 EMBEDDING_MODEL_NAME = ''
 MODEL_VERIFY_ON_SAVE = False
