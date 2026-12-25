@@ -51,7 +51,7 @@ function onEnter(event: KeyboardEvent) {
             <RadioButton value="blend">混合检索</RadioButton>
           </RadioGroup>
           <label>相似度 <InputNumber v-model:value="similarity" :min="0" :max="mode === 'blend' ? 200 : 100" :precision="0" /> %</label>
-          <label>返回 Top <InputNumber v-model:value="top" :min="1" :max="10" :precision="0" /> 个分段</label>
+          <label>返回 Top <InputNumber v-model:value="top" :min="1" :max="100" :precision="0" /> 个分段</label>
         </div>
       </div>
       <p v-if="mode === 'blend'" class="wk-muted">混合得分为向量相似度与全文得分之和，范围为 0–200%。</p>

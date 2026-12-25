@@ -1,4 +1,6 @@
-import { api } from './workspace'
+import { api, reportError } from './workspace'
+import { useUserStore } from '@/stores/user'
+import { exportExcel } from '@/request'
 import type { Page } from './workspace'
 
 export interface ImportedDocument {
@@ -6,10 +8,11 @@ export interface ImportedDocument {
   name: string
   char_length: number
   paragraph_count: number
-  status: '0' | '1' | '2'
+  status: '0' | '1' | '2' | '3' | '4'
 }
 export interface Dataset {
   document_list?: ImportedDocument[]
+  embedding_mode_id?: string | null
   id: string
   name: string
   desc: string
@@ -37,8 +40,8 @@ export const sync = (id: string, sync_type: 'replace' | 'complete') =>
 export const patterns = () => api<{key: string; value: string}[]>('/dataset/document/split_pattern')
 export const split = (data: FormData) => api<Preview[]>('/dataset/document/split', 'POST', data)
 export const createWeb = (body: object) => api<Dataset>('/dataset/web', 'POST', { ...body, async: true })
-export const create = (name: string, desc: string, files: Preview[], titleAsProblem = false) =>
-  api<Dataset>('/dataset', 'POST', { name, desc, documents: documents(files, titleAsProblem) })
+export const create = (name: string, desc: string, files: Preview[], titleAsProblem = false, embedding_mode_id?: string) =>
+  api<Dataset>('/dataset', 'POST', { name, desc, embedding_mode_id, documents: documents(files, titleAsProblem) })
 export const batch = (id: string, files: Preview[], titleAsProblem = false) =>
   api<ImportedDocument[]>('/dataset/' + id + '/document/_bach', 'POST', documents(files, titleAsProblem))
 
@@ -91,3 +94,45 @@ export function downloadText(name: string, body: string, mime = 'text/markdown')
   anchor.click()
   setTimeout(() => URL.revokeObjectURL(anchor.href), 1000)
 }
+
+export interface DatasetModel extends NamedResource {
+  model_name: string
+  status: string
+  is_active: boolean
+}
+
+/** 仅获取指定用途的候选模型，服务端提交时会再次检查归属。 */
+export const embeddingModels = () => api<DatasetModel[]>('/model', 'GET', undefined, { model_type: 'EMBEDDING' })
+export const generationModels = (id: string) => api<DatasetModel[]>('/dataset/' + id + '/model')
+
+/** 提交整个知识库或已选文档的向量重建任务。 */
+export const rebuild = (id: string, ids?: string[]) =>
+  api<boolean>('/dataset/' + id + (ids ? '/document/batch_refresh' : '/re_embedding'), 'PUT',
+    ids ? { id_list: ids } : undefined, { async: 'true' })
+
+/** 整篇文档和手选分段使用不同的后端校验及资源层级。 */
+export function generate(id: string, model_id: string, prompt: string, ids: string[], doc?: string) {
+  const url = '/dataset/' + id + '/document' + (doc ? '/' + doc + '/paragraph' : '') + '/batch_generate_related'
+  return api<boolean>(url, 'PUT', {
+    model_id, prompt, ...(doc ? { paragraph_id_list: ids } : { document_id_list: ids })
+  }, { async: 'true' })
+}
+
+export const createQA = (data: FormData) => api<Dataset>('/dataset/qa', 'POST', data)
+export const uploadSheet = (id: string, kind: 'qa' | 'table', data: FormData) =>
+  api<ImportedDocument[]>('/dataset/' + id + '/document/' + kind, 'POST', data)
+
+/** 模板和导出均通过当前账号的授权请求获取二进制文件。 */
+export async function downloadSheet(name: string, path: string, type?: 'excel' | 'csv') {
+  const token = useUserStore().token
+  const suffix = type === 'csv' ? '.csv' : '.xlsx'
+  try {
+    await exportExcel(name + suffix, path, type ? { type } : undefined, { token })
+  } catch (error) { await reportError(error, token) }
+}
+
+/** 一次建立所选问题与多个文档内分段的关联。 */
+export const batchRelate = (id: string, problem_id_list: string[], rows: Segment[]) =>
+  api<boolean>('/dataset/' + id + '/problem/_batch', 'POST', {
+    problem_id_list, paragraph_list: rows.map(row => ({ paragraph_id: row.id, document_id: row.document_id }))
+  })

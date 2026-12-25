@@ -20,10 +20,14 @@ from apps.setting import providers
 from core.locks import redis_lock
 from core.response import StandardResponse
 
+from .authentication import ApplicationAuth
 from .authentication import application_for
 from .authentication import participant
 from .authentication import refund_question
 from .authentication import reserve_question
+from .flow.engine import Workflow
+from .flow.engine import form_values
+from .flow.graph import Plan
 from .models import Chat
 from .models import ChatRecord
 from .models import default_dataset_setting
@@ -46,6 +50,8 @@ def chat_key(chat_id):
 def open_chat(request, *, application=None, data=None):
     """只缓存标识和对话内容，不序列化模型客户端、数据库实例或外部服务凭据。"""
     if application:
+        if application.type == 'WORK_FLOW' and not application.versions.exists():
+            raise ValidationError('请先发布工作流')
         model_id = application.model_id
         datasets = application.datasets.values_list('pk', flat=True)
         rounds = application.dialogue_number
@@ -56,7 +62,7 @@ def open_chat(request, *, application=None, data=None):
         owner = managed.user if managed and managed.model_id == model_id else request.user
         selected_model(model_id, owner)
         datasets = selected_ids(data, available_datasets(request.user, request.user))
-        rounds = 3 if data['multiple_rounds_dialogue'] else 0
+        rounds = data.get('dialogue_number', 3 if data['multiple_rounds_dialogue'] else 0)
     chat_id = str(uuid4())
     state = {
         'participant': participant(request),
@@ -75,6 +81,9 @@ def open_chat(request, *, application=None, data=None):
                 'dataset_setting': data.get('dataset_setting', default_dataset_setting()),
                 'model_setting': data.get('model_setting', default_model_setting()),
                 'problem_optimization': data['problem_optimization'],
+                'model_params_setting': data.get('model_params_setting', {}),
+                'problem_optimization_prompt': data.get('problem_optimization_prompt', ''),
+                'work_flow': data.get('work_flow'),
             }
         )
     cache.set(chat_key(chat_id), state, timeout=CHAT_TTL)
@@ -85,7 +94,30 @@ def load_chat(request, chat_id):
     """先检查会话有效期和参与者，再处理检索或调用模型。"""
     state = cache.get(chat_key(chat_id))
     if state is None:
-        raise NotFound('会话过期')
+        # 仅恢复本人持久会话。未使用的临时会话随缓存过期。
+        chat = Chat.objects.filter(pk=chat_id, participant=participant(request), is_deleted=False).first()
+        if not chat:
+            raise NotFound('会话过期')
+        app = application_for(request, chat.application_id)
+        rounds = 100 if app.type == 'WORK_FLOW' else app.dialogue_number
+        recent = list(
+            chat.records.order_by('-index').values('index', 'problem_text', 'answer_text', 'paragraph_id')[
+                : max(1, rounds)
+            ]
+        )
+        state = {
+            'participant': chat.participant,
+            'application_id': str(app.pk),
+            'rounds': rounds,
+            'seen': {},
+            'index': recent[0]['index'] + 1 if recent else 0,
+            'history': [],
+        }
+        for row in reversed(recent):
+            state['history'].append({'question': row['problem_text'], 'answer': row['answer_text']})
+            if row['paragraph_id']:
+                state['seen'].setdefault(row['problem_text'], []).append(str(row['paragraph_id']))
+        cache.set(chat_key(chat_id), state, timeout=CHAT_TTL)
     if state['participant'] != participant(request):
         raise PermissionDenied('当前会话不属于此访问者')
     return state
@@ -97,6 +129,11 @@ def sources(request, state):
     if state['application_id']:
         application = application_for(request, state['application_id'])
         owner = application.user
+        if application.type == 'WORK_FLOW':
+            version = application.versions.only('work_flow').first()
+            if not version:
+                raise ValidationError('尚未发布工作流')
+            return None, [], {'flow': Plan(version.work_flow, owner), 'rounds': 100}
         model = selected_model(application.model_id, owner)
         datasets = available_datasets(owner, owner).filter(applications=application)
         config = {
@@ -104,9 +141,18 @@ def sources(request, state):
             'dataset_setting': application.dataset_setting,
             'model_setting': application.model_setting,
             'problem_optimization': application.problem_optimization,
+            'problem_optimization_prompt': application.problem_optimization_prompt,
+            'model_params_setting': application.model_params_setting,
         }
     else:
         model_owner = owner
+        if state.get('work_flow'):
+            managed = application_for(request, state['managed_id'], 'MANAGE') if state.get('managed_id') else None
+            return (
+                None,
+                [],
+                {'flow': Plan(state['work_flow'], managed.user if managed else owner, owner), 'rounds': 100},
+            )
         if state.get('managed_id'):
             managed = application_for(request, state['managed_id'], 'MANAGE')
             if str(managed.model_id) == state['model_id']:
@@ -118,6 +164,8 @@ def sources(request, state):
             'dataset_setting': state.get('dataset_setting', default_dataset_setting()),
             'model_setting': state.get('model_setting', default_model_setting()),
             'problem_optimization': state.get('problem_optimization', False),
+            'problem_optimization_prompt': state.get('problem_optimization_prompt', ''),
+            'model_params_setting': state.get('model_params_setting', {}),
         }
     return model, list(datasets.values_list('pk', flat=True)), config
 
@@ -135,14 +183,16 @@ def build_messages(history, question):
     return [*messages, {'role': 'user', 'content': question}]
 
 
-def optimize(model, history, question, details):
+def optimize(model, history, question, details, template=''):
     """让模型结合最近问答补全用户问题，无法解析时使用原始问题。"""
     start = perf_counter()
     prompt = f'请根据对话上下文补全问题（{question}），只输出一个完整问题，放在 <data></data> 标签中。'
+    if template:
+        prompt = template.replace('{question}', question)
     messages = build_messages(history[-3:], prompt)
     answer = ''.join(providers.chat(model, messages))
     match = re.search(r'<data>(.*?)</data>', answer, re.S)
-    rewritten = (match.group(1).strip() if match else '') or question
+    rewritten = (match.group(1).strip() if match else answer.strip() if template else '') or question
     details['problem_padding'] = {
         'padding_problem_text': rewritten,
         'message_tokens': sum(estimate_tokens(m['content']) for m in messages),
@@ -191,7 +241,11 @@ def references(dataset_ids, query, setting, excluded):
 def render_question(question, config, hits):
     """按总字符预算截取引用，仅替换模板变量一次，保留正文和 JSON 中的花括号。"""
     setting = config['dataset_setting']
-    template = config['model_setting']['prompt'] if hits else setting['no_references_setting']['value']
+    template = (
+        config['model_setting']['prompt']
+        if hits
+        else (config['model_setting'].get('no_references_prompt') or setting['no_references_setting']['value'])
+    )
     remaining = setting['max_paragraph_char_number']
     pieces = []
     for hit in hits:
@@ -220,7 +274,7 @@ def save_turn(chat_id, state, record_id, question, answer, details):
                 pk=chat_id,
                 application_id=state['application_id'],
                 defaults={
-                    'abstract': question,
+                    'abstract': question[:1024],
                     'participant': state['participant'],
                     'client_id': state['participant'][6:] if state['participant'].startswith('guest:') else None,
                 },
@@ -263,7 +317,11 @@ def answer_chunks(model, history, config, question, hits, direct, details):
         return (), hits[0]['content'] if hits else NO_ANSWER
     messages = build_messages(history, render_question(question, config, hits))
     details['chat_step']['message_tokens'] = sum(estimate_tokens(m['content']) for m in messages)
-    return providers.chat(model, messages), ''
+    if config['model_setting'].get('system'):
+        messages.insert(0, {'role': 'system', 'content': config['model_setting']['system']})
+        details['chat_step']['message_tokens'] += estimate_tokens(messages[0]['content'])
+    params = config.get('model_params_setting')
+    return (providers.chat(model, messages, params) if params else providers.chat(model, messages)), ''
 
 
 def events(request, chat_id, data, model, dataset_ids, config, reservation):
@@ -280,33 +338,42 @@ def events(request, chat_id, data, model, dataset_ids, config, reservation):
             payload['error'] = error
         return payload
 
+    details = {}
     try:
         with redis_lock(chat_key(chat_id), timeout=300, blocking_timeout=0):
             state = load_chat(request, chat_id)
             rounds = config['rounds']
             state['rounds'] = rounds
             history = state['history'] = state['history'][-rounds:] if rounds else []
-            details = {}
-            query = (
-                optimize(model, history, question, details) if config['problem_optimization'] and model else question
-            )
             # 旧客户端省略 re_chat 时沿用重复问题排除逻辑，新版仅显式重新生成时排除。
             excluded = state['seen'].get(question, []) if data.get('re_chat', True) else []
-            start = perf_counter()
-            hits, direct = references(dataset_ids, query, config['dataset_setting'], excluded)
-            details['search_step'] = {'paragraph_list': hits, 'run_time': perf_counter() - start}
-            start = perf_counter()
-            details['chat_step'] = {}
-            parts, final = answer_chunks(model, history, config, query, hits, direct, details)
+            if 'flow' in config:
+                flow = Workflow(config['flow'], chat_id, history, question, config['form'], excluded, details)
+                parts, final, direct = flow.generate(), '', False
+            else:
+                query = (
+                    optimize(model, history, question, details, config.get('problem_optimization_prompt'))
+                    if config['problem_optimization'] and model
+                    else question
+                )
+                start = perf_counter()
+                hits, direct = references(dataset_ids, query, config['dataset_setting'], excluded)
+                details['search_step'] = {'paragraph_list': hits, 'run_time': perf_counter() - start}
+                start = perf_counter()
+                details['chat_step'] = {}
+                parts, final = answer_chunks(model, history, config, query, hits, direct, details)
             chunks = []
             for piece in parts:
                 if piece:
                     chunks.append(piece)
                     yield event(piece)
             answer = ''.join(chunks) + final
-            details['chat_step'].update(
-                run_time=perf_counter() - start, answer_tokens=estimate_tokens(answer) if chunks else 0
-            )
+            if 'flow' in config:
+                hits = details['search_step']['paragraph_list']
+            else:
+                details['chat_step'].update(
+                    run_time=perf_counter() - start, answer_tokens=estimate_tokens(answer) if chunks else 0
+                )
             save_turn(chat_id, state, record_id, question, answer, details)
             saved = True
         # 兼容旧客户端在结束帧读取无模型原文；新策略的直接回答和指定答案也按增量发送。
@@ -315,6 +382,8 @@ def events(request, chat_id, data, model, dataset_ids, config, reservation):
             final = ''
         end = event(final, end=True)
         end['has_sources'] = bool(hits)
+        if not isinstance(request.auth, ApplicationAuth):
+            end['execution_details'] = details
         if not state['application_id']:
             # 调试不会写入日志，只在已授权的临时会话响应中展示引文。
             end['paragraph_list'] = hits
@@ -324,7 +393,10 @@ def events(request, chat_id, data, model, dataset_ids, config, reservation):
         yield event('', end=True, error='当前会话正在生成回答，请稍后重试')
     except Exception as exc:
         logger.error('对话处理失败 chat_id=%s type=%s', chat_id, type(exc).__name__)
-        yield event('', end=True, error='回答生成失败，请稍后重试')
+        failed = event('', end=True, error='回答生成失败，请稍后重试')
+        if 'flow' in config and not isinstance(request.auth, ApplicationAuth):
+            failed['execution_details'] = details
+        yield failed
     finally:
         if not saved:
             refund_question(reservation)
@@ -348,12 +420,20 @@ async def async_events(iterator):
         await sync_to_async(iterator.close)()
 
 
-def stream_answer(request, chat_id, data):
-    """先校验权限和额度，阻塞调用返回标准 JSON，异步部署继续逐字输出。"""
+def prepare_answer(request, chat_id, data):
+    """在响应开始前校验会话、资源和表单参数。"""
     state = load_chat(request, chat_id)
     model, datasets, config = sources(request, state)
+    if 'flow' in config:
+        allow_api = not isinstance(request.auth, ApplicationAuth) or not request.auth.public
+        config['form'] = form_values(config['flow'], data.get('form_data', {}), allow_api)
     reservation = reserve_question(request.auth)
-    result = events(request, chat_id, data, model, datasets, config, reservation)
+    return events(request, chat_id, data, model, datasets, config, reservation)
+
+
+def stream_answer(request, chat_id, data):
+    """阻塞调用返回标准 JSON，异步部署继续逐字输出。"""
+    result = prepare_answer(request, chat_id, data)
     if not data['stream']:
         records = list(result)
         if records[-1].get('error'):

@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Button, Card, Checkbox, Empty, Form, FormItem, Input, InputNumber, Pagination, RadioButton, RadioGroup, Result, Select, Space, Spin, Steps, Switch, Textarea, UploadDragger, message } from 'ant-design-vue'
 import type { UploadFile } from 'ant-design-vue'
 import { InboxOutlined } from '@ant-design/icons-vue'
+import EmbeddingSelect from './EmbeddingSelect.vue'
 import * as api from '@/api/datasets'
 import type { ImportedDocument, Preview, PreviewParagraph } from '@/api/datasets'
 
@@ -14,6 +15,17 @@ const id = ref(creating ? '' : String(route.query.id || ''))
 const step = ref(0)
 const busy = ref(false)
 const web = ref(false)
+const embedding = ref<string | null>()
+const format = ref<'text' | 'qa' | 'table'>('text')
+const tabular = computed(() => !web.value && format.value !== 'text')
+const template = computed(() => '/dataset/document/' + (format.value === 'table' ? 'table_template' : 'template') + '/export')
+const templateName = computed(() => format.value === 'table' ? '表格模板' : '问答模板')
+
+/** 切换文件类型时清除不兼容的上传与预览。 */
+function resetFiles() {
+  files.value = []
+  previews.value = []
+}
 const info = reactive({ name: '', desc: '', url: '', selector: '' })
 const files = ref<UploadFile[]>([])
 const previews = ref<Preview[]>([])
@@ -58,7 +70,7 @@ const advanced = ref(false)
 const options = ref<{key: string; value: string}[]>([])
 const rules = reactive({ patterns: [] as string[], limit: 500, with_filter: true })
 const steps = computed(() => [
-  { title: creating ? '基本信息' : '上传文档' }, { title: web.value ? '同步设置' : '分段预览' }, { title: '完成' }
+  { title: creating ? '基本信息' : '上传文档' }, { title: web.value ? '同步设置' : tabular.value ? '核对文件' : '分段预览' }, { title: '完成' }
 ])
 const destination = computed(() => id.value ? '/dataset/' + id.value + '/document' : '/dataset')
 onMounted(async () => {
@@ -68,6 +80,7 @@ onMounted(async () => {
 
 /** 先预览再入库，预览编辑不会重新请求原始文件。 */
 async function preview() {
+  if (tabular.value && !files.value.length) return message.warning('请上传表格文件')
   if (web.value || !files.value.length) {
     if (!web.value && !creating) return message.warning('请选择文档')
     previews.value = []
@@ -76,8 +89,12 @@ async function preview() {
   }
   if (files.value.length > 50) return message.warning('每次最多上传 50 个文件')
   if (files.value.some(item => (item.size || 0) > 100 * 1024 * 1024)) return message.warning('单个文件最多 100 MB')
-  const form = new FormData()
-  for (const item of files.value) form.append('file', item.originFileObj || item as unknown as File)
+  if (tabular.value) {
+    if (files.value.some(item => !/\.(csv|xlsx?)$/i.test(item.name))) return message.warning('请选择 CSV、XLS 或 XLSX 表格')
+    step.value = 1
+    return
+  }
+  const form = uploadBody()
   if (advanced.value) {
     for (const pattern of rules.patterns) form.append('patterns', pattern)
     form.append('limit', String(rules.limit))
@@ -91,6 +108,13 @@ async function preview() {
     step.value = 1
   } catch { return } finally { busy.value = false }
 }
+/** 预览与直接上传均通过重复的 file 字段保留多文件顺序。 */
+function uploadBody() {
+  const form = new FormData()
+  for (const item of files.value) form.append('file', item.originFileObj || item as unknown as File)
+  return form
+}
+
 /** 追加使用原接口的批量路径；新建时提交完整的预览结果。 */
 async function save() {
   if (busy.value) return
@@ -104,8 +128,18 @@ async function save() {
   }
   busy.value = true
   try {
-    if (creating) {
-      const result = web.value ? await api.createWeb(info) : await api.create(info.name, info.desc, previews.value, titleAsProblem.value)
+    if (tabular.value && !creating) {
+      summary.value = await api.uploadSheet(id.value, format.value === 'qa' ? 'qa' : 'table', uploadBody())
+    } else if (creating) {
+      const model = embedding.value || undefined
+      const body = uploadBody()
+      body.append('name', info.name)
+      body.append('desc', info.desc)
+      if (model) body.append('embedding_mode_id', model)
+      const result = web.value
+        ? await api.createWeb({ ...info, embedding_mode_id: model })
+        : tabular.value ? await api.createQA(body)
+          : await api.create(info.name, info.desc, previews.value, titleAsProblem.value, model)
       id.value = result.id
       summary.value = result.document_list || []
     } else {
@@ -126,22 +160,38 @@ async function save() {
       <Form v-if="step === 0" layout="vertical" class="narrow" :model="info" @finish="preview">
         <template v-if="creating">
           <FormItem label="数据集名称" name="name" :rules="[{ required: true, whitespace: true, message: '请填写数据集名称' }]">
-            <Input v-model:value="info.name" :maxlength="20" show-count placeholder="例如 产品使用手册" />
+            <Input v-model:value="info.name" :maxlength="64" show-count placeholder="例如 产品使用手册" />
           </FormItem>
           <FormItem label="描述" name="desc" :rules="[{ required: true, whitespace: true, message: '请填写描述' }]">
             <Textarea v-model:value="info.desc" :maxlength="256" :rows="3" show-count />
           </FormItem>
+          <FormItem label="向量模型"><EmbeddingSelect v-model="embedding" /></FormItem>
           <FormItem label="来源">
             <RadioGroup v-model:value="web" button-style="solid">
               <RadioButton :value="false">通用文档</RadioButton><RadioButton :value="true">Web 站点</RadioButton>
             </RadioGroup>
           </FormItem>
         </template>
+        <FormItem v-if="!web" label="导入方式">
+          <RadioGroup v-model:value="format" @change="resetFiles">
+            <RadioButton value="text">普通文档</RadioButton>
+            <RadioButton value="qa">问答对</RadioButton>
+            <RadioButton v-if="!creating" value="table">表格</RadioButton>
+          </RadioGroup>
+          <div v-if="tabular">
+            <p class="wk-muted">{{ format === 'qa' ? '每行是一组问答，多个问题在单元格内用换行分隔。' : '首行作为列名，每行数据生成一个分段，合并单元格将自动填充。' }}</p>
+            <Space>
+              <Button size="small" @click="api.downloadSheet(templateName, template, 'excel')">下载 Excel 模板</Button>
+              <Button size="small" @click="api.downloadSheet(templateName, template, 'csv')">下载 CSV 模板</Button>
+            </Space>
+          </div>
+        </FormItem>
         <FormItem v-if="!web" label="本地文档">
-          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple accept=".md,.txt,.markdown,.csv,.html,.log,.docx,.pdf">
+          <UploadDragger v-model:file-list="files" :before-upload="() => false" multiple :accept="tabular ? '.csv,.xls,.xlsx' : '.md,.txt,.markdown,.csv,.html,.htm,.log,.docx,.pdf'">
             <p class="ant-upload-drag-icon"><InboxOutlined /></p>
             <p>拖入文件或点击选择文档</p>
-            <p class="wk-muted">支持 TXT、Markdown、CSV、LOG、HTML、DOCX 和 PDF，每次最多 50 个文件，每个文件最多 100 MB{{ creating ? '，也可以先创建空数据集' : '' }}</p>
+            <p v-if="tabular" class="wk-muted">支持 CSV、XLS 和 XLSX，每个工作表导入为一篇文档。</p>
+            <p v-else class="wk-muted">支持 TXT、Markdown、CSV、LOG、HTML、DOCX 和 PDF，每次最多 50 个文件，每个文件最多 100 MB{{ creating ? '，也可以先创建空数据集' : '' }}</p>
           </UploadDragger>
         </FormItem>
         <Button type="primary" :loading="busy" html-type="submit">下一步</Button>
@@ -155,6 +205,10 @@ async function save() {
           </Form>
           <p class="wk-muted">同步入口和同站链接。留空选择器会提取整页正文。</p>
         </div>
+        <div v-else-if="tabular" class="narrow">
+          <h3>待导入文件（{{ files.length }}）</h3>
+          <Card v-for="file in files" :key="file.uid" size="small" class="part">{{ file.name }}</Card>
+        </div>
         <div v-else-if="files.length" class="layout">
           <div>
             <h3>分段方式</h3>
@@ -165,7 +219,7 @@ async function save() {
               <FormItem label="分段标识">
                 <Select v-model:value="rules.patterns" mode="tags" placeholder="选择标识或输入正则表达式" :options="options.map(o => ({ label: o.key, value: o.value }))" />
               </FormItem>
-              <FormItem label="段落字符上限"><InputNumber v-model:value="rules.limit" :min="50" :max="4096" /></FormItem>
+              <FormItem label="段落字符上限"><InputNumber v-model:value="rules.limit" :min="50" :max="100000" /></FormItem>
               <FormItem label="过滤多余空白"><Switch v-model:checked="rules.with_filter" /></FormItem>
             </Form>
             <p class="rebuild"><Checkbox v-model:checked="titleAsProblem">添加分段标题为关联问题</Checkbox></p>
@@ -179,7 +233,7 @@ async function save() {
               <p class="wk-muted">共 {{ current.content.length }} 段，可直接编辑标题和正文。</p>
               <Card v-for="(row, index) in pageRows" :key="offset + index" size="small" class="part">
                 <Input v-model:value="row.title" placeholder="段落标题" :maxlength="256" :bordered="false" />
-                <Textarea v-model:value="row.content" :maxlength="4096" :auto-size="{ minRows: 2, maxRows: 9 }" />
+                <Textarea v-model:value="row.content" :maxlength="102400" :auto-size="{ minRows: 2, maxRows: 9 }" />
                 <Select v-if="titleAsProblem" mode="tags" placeholder="按回车添加关联问题" class="part" style="width:100%"
                   :value="previewQuestions(row)" @change="values => setQuestions(row, values as string[])" />
                 <span class="wk-muted">{{ row.content.length }} 个字符</span>

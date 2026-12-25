@@ -62,7 +62,7 @@ class ApplicationTests(APITestCase):
         url = f'{ROOT}/{app_id}'
         self.assertTrue(ApplicationAccessToken.objects.filter(application_id=app_id).exists())
         self.assertEqual(len(self.client.get(url + '/list_dataset').json()['data']), 1)
-        self.assertEqual(self.client.get(url).json()['data'], app)
+        self.assertEqual(self.client.get(url).json()['data'], {**app, 'work_flow': {}})
         response = self.client.put(url, {'dataset_id_list': [], 'name': '修订'}, format='json')
         self.assertEqual(response.json()['data']['dataset_id_list'], [])
         self.assertEqual(response.json()['data']['example'], data['example'])
@@ -88,7 +88,7 @@ class ApplicationTests(APITestCase):
             ('get', hit, {'query_text': '问' * 4097}),
             ('get', hit, {'query_text': '问', 'similarity': 'NaN'}),
             ('get', hit, {'query_text': '问', 'similarity': 1.1}),
-            ('get', hit, {'query_text': '问', 'top_number': 11}),
+            ('get', hit, {'query_text': '问', 'top_number': 101}),
             ('post', ROOT, {'name': '助手', 'dataset_id_list': ['无效编号']}),
             ('post', ROOT + '/chat/open', {'model_id': '无效编号'}),
             ('post', ROOT + '/authentication', {'access_token': '  '}),

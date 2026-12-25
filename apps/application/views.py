@@ -3,12 +3,15 @@
 import json
 from pathlib import Path
 
+from django.contrib.auth.hashers import make_password
 from django.db import transaction
 from django.http import HttpResponse
 from django.shortcuts import get_object_or_404
 from drf_spectacular.types import OpenApiTypes
 from drf_spectacular.utils import extend_schema
+from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
+from rest_framework.exceptions import ValidationError
 from rest_framework.parsers import MultiPartParser
 from rest_framework.views import APIView
 
@@ -17,6 +20,7 @@ from apps.dataset.images import save_image
 from apps.dataset.services import annotated_datasets
 from apps.dataset.services import dataset_data
 from apps.embedding.services import search
+from apps.setting.access import visible
 from apps.setting.models import Model
 from core.pagination import page
 from core.permissions import WorkspacePermission
@@ -33,10 +37,12 @@ from .authentication import ChatPermission
 from .authentication import application_for
 from .authentication import apply_cross_origin
 from .authentication import exchange_access_token
+from .flow.graph import base_properties
 from .models import ApplicationAccessToken
 from .models import ApplicationApiKey
 from .models import new_access_token
 from .serializers import ApplicationInput
+from .serializers import ApplicationListSerializer
 from .serializers import ApplicationModelSerializer
 from .serializers import ApplicationQuery
 from .serializers import ApplicationSerializer
@@ -94,13 +100,14 @@ class Applications(ManagementView):
     def get(self, request):
         """按名称、描述筛选应用。"""
         filters = validated(ApplicationQuery, request.query_params)
-        return serialized_list(application_list(request.user, filters), ApplicationSerializer)
+        return serialized_list(application_list(request.user, filters), ApplicationListSerializer)
 
     @extend_schema(tags=['应用'], summary='创建应用', request=ApplicationInput, responses=ACTION_RESPONSES)
     def post(self, request):
         """同时创建公开链接与知识库关联。"""
-        save_application(request.user, validated(ApplicationInput, request.data))
-        return StandardResponse(data=True)
+        data = validated(ApplicationInput, request.data)
+        app = save_application(request.user, data)
+        return StandardResponse(data=ApplicationSerializer(app).data if 'type' in data else True)
 
 
 class ApplicationPage(ManagementView):
@@ -116,7 +123,9 @@ class ApplicationPage(ManagementView):
     def get(self, request, current_page, page_size):
         """只序列化本页的数据。"""
         filters = validated(ApplicationQuery, request.query_params)
-        return serialized_list(application_list(request.user, filters), ApplicationSerializer, current_page, page_size)
+        return serialized_list(
+            application_list(request.user, filters), ApplicationListSerializer, current_page, page_size
+        )
 
 
 class Detail(InvocationView):
@@ -235,6 +244,12 @@ class AccessLink(ManagementView):
         link, _ = ApplicationAccessToken.objects.select_for_update().get_or_create(application=app)
         if data.pop('access_token_reset'):
             link.access_token = new_access_token()
+        if password := data.pop('password', None):
+            link.password_hash = make_password(password)
+        if data.get('authentication', link.authentication) and not link.password_hash:
+            raise ValidationError('请设置访问密码')
+        if data.get('authentication') is False:
+            link.password_hash = ''
         for field, value in data.items():
             setattr(link, field, value)
         link.updated_by = request.user
@@ -250,7 +265,10 @@ class Exchange(PublicView):
         """链接本身不能直接用作会话凭证。"""
         data = validated(ExchangeInput, request.data)
         previous = request.headers.get('Authorization', '').rsplit(' ', 1)[-1]
-        return StandardResponse(data=exchange_access_token(data['access_token'], previous))
+        password = data.get('password') or (data.get('authentication_value') or {}).get('value', '')
+        return StandardResponse(
+            data=exchange_access_token(data['access_token'], previous, password, request.META.get('REMOTE_ADDR', ''))
+        )
 
 
 class Profile(InvocationView):
@@ -263,19 +281,48 @@ class Profile(InvocationView):
             raise PermissionDenied('请使用应用访问凭证')
         app = application_for(request, request.auth.application_id)
         show_source = request.auth.link.show_source if request.auth.public else True
-        return StandardResponse(data={**ProfileSerializer(app).data, 'show_source': show_source})
+        profile = dict(ProfileSerializer(app).data)
+        if app.type == 'WORK_FLOW':
+            version = app.versions.only('work_flow').first()
+            if not version:
+                raise ValidationError('工作流尚未发布')
+            base = base_properties(version.work_flow)
+            profile['user_input_field_list'] = base.get('user_input_field_list') or []
+            for field in ('name', 'desc', 'prologue'):
+                if field in base.get('node_data', {}):
+                    profile[field] = base['node_data'][field]
+        profile.update(show_source=show_source, show_history=not request.auth.public or request.auth.link.show_history)
+        return StandardResponse(data=profile)
+
+
+class ModelFilter(serializers.Serializer):
+    """编辑器可按节点限制可选模型类型。"""
+
+    model_type = serializers.ChoiceField(choices=['LLM', 'RERANKER', 'STT', 'TTS', 'EMBEDDING'], default='LLM')
+
+
+def allowed_models(app, user):
+    """协作者只能选择双方均可见的模型或保留当前绑定。"""
+    from django.db.models import Q
+
+    models = visible(Model.objects.all(), app.user, 'MODEL')
+    if user.pk != app.user_id:
+        models = models.filter(
+            Q(pk__in=visible(Model.objects.all(), user, 'MODEL'))
+            | Q(pk__in=[app.model_id, app.stt_model_id, app.tts_model_id])
+        )
+    return models
 
 
 class AvailableModels(ManagementView):
     """提供应用设置可用的模型元数据，团队管理员可保留已有绑定。"""
 
-    @extend_schema(tags=['应用'], summary='应用可用模型', responses=schema.RELATED)
+    @extend_schema(tags=['应用'], summary='应用可用模型', parameters=[ModelFilter], responses=schema.RELATED)
     def get(self, request, application_id):
         """仅返回可用于问答的模型基本信息，绝不返回凭据。"""
         app = application_for(request, application_id, 'MANAGE')
-        models = Model.objects.filter(user=app.user, model_type='LLM').defer('credential').order_by('-created_at')
-        if request.user.pk != app.user_id:
-            models = models.filter(pk=app.model_id)
+        filters = validated(ModelFilter, request.query_params)
+        models = allowed_models(app, request.user).filter(**filters).defer('credential').order_by('-created_at')
         return serialized_list(models, ApplicationModelSerializer)
 
 

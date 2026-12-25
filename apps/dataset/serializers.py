@@ -12,6 +12,7 @@ from core.swagger_schema import ErrorResponse
 from core.swagger_schema import StandardResponseSerializer
 
 from .models import HitHandlingMethod
+from .models import Status
 from .splitting import compile_patterns
 from .web import site_url
 
@@ -19,12 +20,16 @@ from .web import site_url
 class DatasetQuery(serializers.Serializer):
     """知识库列表与分页共用名称、描述筛选条件。"""
 
-    name = serializers.CharField(required=False, allow_blank=True, max_length=20)
+    name = serializers.CharField(required=False, allow_blank=True, max_length=64)
     desc = serializers.CharField(required=False, allow_blank=True, max_length=256)
 
 
 class DocumentQuery(serializers.Serializer):
-    """文档列表与分页的名称、命中类型条件。"""
+    """文档列表与分页支持按处理状态、是否启用、文档名称和命中类型筛选。"""
+
+    status = serializers.ChoiceField(choices=Status.choices, required=False, allow_blank=True)
+    # GET 查询未携带此参数时不受 HTML 表单隐式 False 的影响。
+    is_active = serializers.BooleanField(required=False, allow_null=True)
 
     hit_handling_method = serializers.ChoiceField(choices=HitHandlingMethod.choices, required=False, allow_blank=True)
 
@@ -35,7 +40,7 @@ class ParagraphQuery(serializers.Serializer):
     """段落按标题与正文筛选，空值表示不限。"""
 
     title = serializers.CharField(required=False, allow_blank=True, max_length=256)
-    content = serializers.CharField(required=False, allow_blank=True, max_length=4096)
+    content = serializers.CharField(required=False, allow_blank=True, max_length=102400)
 
 
 class ProblemInput(serializers.Serializer):
@@ -53,7 +58,7 @@ class ParagraphInput(serializers.Serializer):
     """导入及更新时复用相同的正文与问题校验。"""
 
     title = serializers.CharField(max_length=256, required=False, allow_null=True, allow_blank=True)
-    content = serializers.CharField(max_length=4096, trim_whitespace=False)
+    content = serializers.CharField(max_length=102400, trim_whitespace=False)
     problem_list = ProblemInput(many=True, required=False)
     is_active = serializers.BooleanField(required=False)
 
@@ -67,7 +72,7 @@ class ParagraphInput(serializers.Serializer):
 class ParagraphEdit(ParagraphInput):
     """只放宽正文的必填要求，嵌套问题仍须提供内容。"""
 
-    content = serializers.CharField(max_length=4096, trim_whitespace=False, required=False)
+    content = serializers.CharField(max_length=102400, trim_whitespace=False, required=False)
 
 
 class HitSettings(serializers.Serializer):
@@ -100,7 +105,9 @@ class DocumentEdit(HitSettings):
 class DatasetInfo(serializers.Serializer):
     """两类知识库共用的基础信息。"""
 
-    name = serializers.CharField(max_length=20)
+    embedding_mode_id = serializers.UUIDField(required=False, allow_null=True)
+
+    name = serializers.CharField(max_length=64)
     desc = serializers.CharField(max_length=256, required=False, allow_blank=True, default='')
 
 
@@ -113,7 +120,9 @@ class DatasetInput(DatasetInfo):
 class DatasetEdit(serializers.Serializer):
     """管理者可以更新描述、站点参数与应用关联。"""
 
-    name = serializers.CharField(max_length=20, required=False)
+    embedding_mode_id = serializers.UUIDField(required=False, allow_null=True)
+
+    name = serializers.CharField(max_length=64, required=False)
     desc = serializers.CharField(max_length=256, required=False, allow_blank=True)
     meta = serializers.DictField(required=False)
     application_id_list = serializers.ListField(child=serializers.UUIDField(), required=False)
@@ -139,6 +148,12 @@ class JobOptions(serializers.Serializer):
     def get_fields(self):
         """通过字段字典声明与 Python 关键字同名的接口参数。"""
         return {**super().get_fields(), 'async': serializers.BooleanField(default=False)}
+
+
+class RefreshOptions(JobOptions):
+    """兼容原网页刷新，显式要求仅重建索引时禁止覆盖文档内容。"""
+
+    reindex_only = serializers.BooleanField(default=False)
 
 
 class WebInput(DatasetInfo, JobOptions):
@@ -235,7 +250,7 @@ class SplitInput(serializers.Serializer):
         child=serializers.CharField(max_length=512, trim_whitespace=False), max_length=30, required=False
     )
     with_filter = serializers.BooleanField(required=False, default=False)
-    limit = serializers.IntegerField(required=False, default=4096, min_value=50, max_value=4096)
+    limit = serializers.IntegerField(required=False, default=4096, min_value=50, max_value=100000)
 
     def validate_file(self, uploads):
         """先核验整批文件，超限时不读取任何文件内容。"""
@@ -277,3 +292,79 @@ class DatasetPageResult(StandardResponseSerializer):
 DETAIL = {200: DatasetResult, 'default': ErrorResponse}
 LIST = {200: DatasetListResult, 'default': ErrorResponse}
 PAGE = {200: DatasetPageResult, 'default': ErrorResponse}
+
+
+class SpreadsheetInput(serializers.Serializer):
+    """问答模板和普通表格采用相同的多文件上传约定。"""
+
+    file = serializers.ListField(child=serializers.FileField(), allow_empty=False, max_length=50)
+
+    def validate_file(self, items):
+        """只解析支持的表格格式。"""
+        for item in items:
+            if not item.name.lower().endswith(('.csv', '.xls', '.xlsx')) or item.size > 100 * 1024 * 1024:
+                raise serializers.ValidationError('仅支持不超过 100 MB 的 CSV、XLS、XLSX 文件')
+        return items
+
+
+class QADatasetInput(SpreadsheetInput, DatasetInfo):
+    """从问答模板创建知识库时同时校验基础信息。"""
+
+
+class TemplateQuery(serializers.Serializer):
+    """模板下载格式。"""
+
+    type = serializers.ChoiceField(choices=('csv', 'excel'))
+
+
+class FileInput(serializers.Serializer):
+    """工作流附件或音频。"""
+
+    file = serializers.FileField()
+
+    def validate_file(self, upload):
+        """限制单个附件大小，避免意外写入超大二进制内容。"""
+        if upload.size > 100 * 1024 * 1024:
+            raise serializers.ValidationError('单个附件不能超过 100 MB')
+        return upload
+
+
+class GenerateDocuments(serializers.Serializer):
+    """选择对话模型，并将分段正文代入提示词。"""
+
+    document_id_list = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=500)
+    model_id = serializers.UUIDField()
+    prompt = serializers.CharField(max_length=65536)
+
+    def validate_prompt(self, prompt):
+        """每次生成都应包含当前分段的正文。"""
+        if '{data}' not in prompt:
+            raise serializers.ValidationError('请在提示词中添加分段内容占位符 {data}')
+        return prompt
+
+
+class GenerateParagraphs(GenerateDocuments):
+    """局部生成仅处理指定文档下的选中分段。"""
+
+    document_id_list = None
+    paragraph_id_list = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=500)
+
+
+class AssociationTarget(serializers.Serializer):
+    """批量关联时明确传入每个段落对应的文档。"""
+
+    document_id = serializers.UUIDField()
+    paragraph_id = serializers.UUIDField()
+
+
+class BatchAssociation(serializers.Serializer):
+    """多个问题与多个分段建立笛卡尔积，重复的关联保留原编号。"""
+
+    problem_id_list = serializers.ListField(child=serializers.UUIDField(), allow_empty=False, max_length=500)
+    paragraph_list = AssociationTarget(many=True, allow_empty=False, max_length=500)
+
+    def validate(self, attrs):
+        """限制一次写入的关系数，避免两个大列表造成资源耗尽。"""
+        if len(attrs['problem_id_list']) * len(attrs['paragraph_list']) > 10000:
+            raise serializers.ValidationError('每次最多添加 10000 条关联，请分批操作')
+        return attrs

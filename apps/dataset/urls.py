@@ -2,6 +2,7 @@
 
 from django.urls import path
 
+from . import operations
 from . import views
 
 app_name = 'dataset'
@@ -16,6 +17,21 @@ QUESTION = QUESTIONS + '/<uuid:problem_id>'
 PAGE = '/<int:current_page>/<int:page_size>'
 
 urlpatterns = [
+    path('file', operations.UploadFile.as_view(), name='upload_file'),
+    path('file/<uuid:file_id>', operations.ReadFile.as_view(), name='file'),
+    path('dataset/qa', operations.QADataset.as_view(), name='qa_dataset'),
+    path('dataset/document/template/export', operations.Template.as_view(), name='qa_template'),
+    path('dataset/document/table_template/export', operations.Template.as_view(qa=False), name='table_template'),
+    path(DATASET + '/model', operations.Models.as_view(), name='dataset_model'),
+    path(DATASET + '/re_embedding', operations.Rebuild.as_view(), name='re_embedding'),
+    path(DATASET + '/export', operations.Export.as_view(), name='export'),
+    path(DOCUMENTS + '/qa', operations.SpreadsheetDocuments.as_view(), name='qa_documents'),
+    path(DOCUMENTS + '/table', operations.SpreadsheetDocuments.as_view(qa=False), name='table_documents'),
+    path(DOCUMENTS + '/batch_refresh', operations.RebuildDocuments.as_view(), name='batch_refresh'),
+    path(DOCUMENTS + '/batch_generate_related', operations.GenerateDocuments.as_view(), name='generate_documents'),
+    path(DOCUMENT + '/export', operations.Export.as_view(), name='document_export'),
+    path(DOCUMENT + '/sync', operations.SyncDocument.as_view(), name='sync_document'),
+    path(PARAGRAPHS + '/batch_generate_related', operations.GenerateParagraphs.as_view(), name='generate_paragraphs'),
     path('dataset/tasks/<uuid:task_id>', views.WebJob.as_view(), name='web_job'),
     path('image', views.UploadImage.as_view(), name='upload_image'),
     path('image/<uuid:image_id>', views.ReadImage.as_view(), name='image'),

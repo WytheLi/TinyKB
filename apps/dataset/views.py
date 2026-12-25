@@ -20,6 +20,7 @@ from core.swagger_schema import ACTION_RESPONSES
 from core.swagger_schema import PAGE_PARAMETERS
 
 from . import batch
+from . import processing
 from . import serializers as inputs
 from . import services
 from . import tasks
@@ -62,9 +63,16 @@ def get_paragraph(request, dataset_id, document_id, paragraph_id):
 
 
 def filtered(request, queryset, serializer):
-    """只用序列化器校验过的字段构造模糊筛选条件。"""
+    """文本使用部分匹配，枚举和布尔值精确匹配，False 也应生效。"""
     filters = validated(serializer, request.query_params)
-    return queryset.filter(**{f'{key}__icontains': value for key, value in filters.items() if value})
+    exact = {'hit_handling_method', 'is_active', 'status'}
+    return queryset.filter(
+        **{
+            key if key in exact else f'{key}__icontains': value
+            for key, value in filters.items()
+            if value is not None and value != ''
+        }
+    )
 
 
 def datasets(request):
@@ -469,18 +477,24 @@ class DocumentRefresh(WorkspaceView):
         tags=['知识库'],
         operation_id='dataset_document_refresh_put',
         summary='刷新文档',
-        parameters=[inputs.JobOptions],
+        parameters=[inputs.RefreshOptions],
         request=None,
         responses=ACTION_RESPONSES,
     )
     def put(self, request, dataset_id, document_id):
-        """网页重新下载，普通文件仅重建索引。"""
+        """网页默认重新下载；普通文件和仅重建模式都保留现有正文及人工标注。"""
         document = get_document(request, dataset_id, document_id)
-        if validated(inputs.JobOptions, request.query_params)['async']:
+        options = validated(inputs.RefreshOptions, request.query_params)
+        if options['async']:
+            if options['reindex_only']:
+                data = {'document_id_list': [str(document.pk)]}
+                return StandardResponse(data=tasks.enqueue(request.user, 'reindex', data, dataset_id))
             return StandardResponse(
                 data=tasks.enqueue(request.user, 'refresh', {'id_list': [str(document.pk)]}, dataset_id)
             )
-        refresh = web.refresh_web if document.type == Type.WEB else services.refresh_document
+        refresh = (
+            web.refresh_web if document.type == Type.WEB and not options['reindex_only'] else services.refresh_document
+        )
         return StandardResponse(data=refresh(document, request.user))
 
 
@@ -670,7 +684,16 @@ class QuestionPage(WorkspaceView):
 
 
 class BatchQuestions(WorkspaceView):
-    """问题库批量删除。"""
+    """问题库批量删除与关联。"""
+
+    @extend_schema(
+        tags=['问题库'], summary='批量关联分段', request=inputs.BatchAssociation, responses=ACTION_RESPONSES
+    )
+    def post(self, request, dataset_id):
+        """复用所选问题，关联到每个已校验的分段。"""
+        dataset = get_dataset(request, dataset_id)
+        processing.associate_many(dataset, validated(inputs.BatchAssociation, request.data), request.user)
+        return StandardResponse(data=True)
 
     @extend_schema(tags=['问题库'], summary='批量删除问题', request=ID_ARRAY, responses=ACTION_RESPONSES)
     def delete(self, request, dataset_id):

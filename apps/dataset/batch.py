@@ -82,11 +82,14 @@ def move_documents(source, target, ids, user):
     """跨知识库迁移整篇文档，完整保留段落编号及引用。"""
     if source.pk == target.pk:
         raise ValidationError('请选择其他目标知识库')
-    selected(Dataset.objects.all(), [source.pk, target.pk])
+    locked = {row.pk: row for row in selected(Dataset.objects.all(), [source.pk, target.pk])}
+    source, target = locked[source.pk], locked[target.pk]
     selected(source.documents.all(), ids)
     paragraphs = Paragraph.objects.filter(dataset=source, document_id__in=ids)
     move_problems(paragraphs, target, user)
     paragraphs.update(dataset=target, updated_at=timezone.now(), updated_by=user)
+    if source.embedding_mode_id != target.embedding_mode_id:
+        reindex(target.paragraphs.filter(document_id__in=ids).select_for_update().order_by('pk'))
     changes = {}
     if source.type != target.type:
         changes['type'] = target.type
@@ -108,6 +111,8 @@ def move_paragraphs(source, target, ids, user):
     if source.dataset_id != target.dataset_id:
         move_problems(paragraphs, target.dataset, user)
     paragraphs.update(dataset_id=target.dataset_id, document=target, updated_at=timezone.now(), updated_by=user)
+    if source.dataset_id != target.dataset_id and source.dataset.embedding_mode_id != target.dataset.embedding_mode_id:
+        reindex(target.paragraphs.filter(pk__in=ids).select_for_update().order_by('pk'))
     for doc in docs:
         update_document(doc, user)
 

@@ -2,6 +2,7 @@
 
 from django.urls import path
 
+from . import apply_views
 from . import views
 
 app_name = 'setting'
@@ -18,4 +19,12 @@ urlpatterns = [
     path('model', views.Models.as_view(), name='models'),
     path('model/<uuid:model_id>', views.ModelDetail.as_view(), name='model'),
     path('model/<uuid:model_id>/meta', views.ModelMeta.as_view(), name='model_meta'),
+    path('model/<uuid:model_id>/model_params_form', views.ModelParamsForm.as_view(), name='model_params_form'),
+    path('model/<uuid:model_id>/pause_download', views.PauseDownload.as_view(), name='pause_download'),
+    path('model/<uuid:model_id>/embed_documents', apply_views.EmbedDocuments.as_view(), name='embed_documents'),
+    path('model/<uuid:model_id>/embed_query', apply_views.EmbedQuery.as_view(), name='embed_query'),
+    path(
+        'model/<uuid:model_id>/compress_documents', apply_views.CompressDocuments.as_view(), name='compress_documents'
+    ),
+    path('valid/<str:valid_type>/<int:valid_count>', apply_views.Capacity.as_view(), name='valid'),
 ]

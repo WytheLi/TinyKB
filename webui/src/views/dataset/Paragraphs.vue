@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Button, Card, Checkbox, Empty, InputSearch, Modal, Select, Space, Spin, Switch, Tooltip, message } from 'ant-design-vue'
-import { ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SwapOutlined } from '@ant-design/icons-vue'
+import { QuestionCircleOutlined, ArrowLeftOutlined, DeleteOutlined, PlusOutlined, SwapOutlined } from '@ant-design/icons-vue'
 import { api, mergePage, type Page } from '@/api/workspace'
 import ParagraphDialog from '@/components/workspace/ParagraphDialog.vue'
 
+import GenerateDialog from './GenerateDialog.vue'
 import MoveDialog from './MoveDialog.vue'
 
 interface Paragraph {
@@ -24,6 +25,7 @@ const endpoint = computed(() => doc.value + '/paragraph')
 const heading = ref('')
 const selecting = ref(false)
 const selected = ref<string[]>([])
+const generation = ref<InstanceType<typeof GenerateDialog>>()
 const move = ref<InstanceType<typeof MoveDialog>>()
 const sourceUrl = ref('')
 
@@ -158,6 +160,7 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
       <h2 :title="heading">{{ heading || '文档详情' }}</h2>
       <template v-if="selecting">
         <span>已选 {{ selected.length }} 项</span>
+        <Button :disabled="!selected.length" @click="generation?.open(selected)">生成关联问题</Button>
         <Button :disabled="!selected.length" @click="move?.open(selected)">迁移</Button>
         <Button danger :disabled="!selected.length" @click="deleteSelection">批量删除</Button>
         <Button @click="resetSelection">取消选择</Button>
@@ -191,6 +194,11 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
           <p>{{ item.content }}</p>
           <div class="summary">
             <span class="wk-muted">{{ item.content.length.toLocaleString() }} 个字符</span>
+            <Tooltip v-if="!selecting" title="生成关联问题">
+              <Button type="text" size="small" aria-label="生成分段问题" @click.stop="generation?.open([item.id])">
+                <QuestionCircleOutlined />
+              </Button>
+            </Tooltip>
             <Tooltip v-if="!selecting" title="迁移分段">
               <Button type="text" size="small" aria-label="迁移分段" @click.stop="move?.open([item.id])">
                 <SwapOutlined />
@@ -208,6 +216,7 @@ function saved(record: Pick<Paragraph, 'id' | 'title' | 'content'>) {
     <div v-if="rows.length < total" ref="sentinel" class="more">
       <Button type="link" :loading="busy" @click="load()">加载更多</Button>
     </div>
+    <GenerateDialog ref="generation" :dataset="String(route.params.id)" :document="String(route.params.documentId)" @changed="load(true)" />
     <MoveDialog ref="move" :dataset="String(route.params.id)" :document="String(route.params.documentId)" @moved="load(true)" />
     <ParagraphDialog ref="dialog" @saved="saved" />
   </section>

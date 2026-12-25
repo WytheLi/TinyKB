@@ -6,6 +6,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from django.contrib.auth.models import Group
+from django.core.management import call_command
 from django.test import override_settings
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
@@ -21,7 +22,6 @@ from apps.setting.models import TeamMember
 from apps.setting.team import team_for
 from apps.users.tests.fixtures import make_existing_user
 from core.exceptions import AppApiException
-from scripts.init_model_providers import initialize_providers
 
 
 class SettingsCase(APITestCase):
@@ -153,7 +153,7 @@ class ModelTests(SettingsCase):
     def setUpTestData(cls):
         """在测试库模拟同步返回的两种供应商模型。"""
         super().setUpTestData()
-        initialize_providers()
+        call_command('init_model_providers', verbosity=0)
         ProviderModel.objects.bulk_create(
             [
                 ProviderModel(provider_id=providers.AZURE, model_name='gpt-4-0613', display_name='GPT-4'),

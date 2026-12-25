@@ -12,6 +12,15 @@ KIMI = 'model_kimi_provider'
 OPENAI = 'model_openai_provider'
 OLLAMA = 'model_ollama_provider'
 SPARK = 'model_xf_provider'
+GEMINI = 'model_gemini_provider'
+VOLC = 'model_volcanic_engine_provider'
+TENCENT = 'model_tencent_provider'
+BEDROCK = 'model_aws_bedrock_provider'
+LOCAL = 'model_local_provider'
+XINFERENCE = 'model_xinference_provider'
+VLLM = 'model_vllm_provider'
+BAILIAN = 'aliyun_bai_lian_model_provider'
+SELF_HOSTED = (OLLAMA, XINFERENCE, VLLM)
 
 # 供应商 API 地址与模型目录分离。Ollama 为自建服务，需部署者显式指定地址。
 CLOUD_BASES = {
@@ -20,6 +29,8 @@ CLOUD_BASES = {
     GLM: 'https://open.bigmodel.cn/api/paas/v4',
     KIMI: 'https://api.moonshot.cn/v1',
     OPENAI: 'https://api.openai.com/v1',
+    GEMINI: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    VOLC: 'https://ark.cn-beijing.volces.com/api/v3',
 }
 
 
@@ -33,7 +44,7 @@ def service_url(provider, supplied=''):
         raise ValidationError('API 域名与管理员配置不一致')
     try:
         url = urlsplit(base)
-        schemes = ('https', 'http') if provider == OLLAMA else ('https',)
+        schemes = ('https', 'http') if provider in SELF_HOSTED else ('https',)
         if (
             url.scheme not in schemes
             or not url.hostname

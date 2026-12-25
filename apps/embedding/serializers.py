@@ -11,7 +11,7 @@ class SearchInput(serializers.Serializer):
     """全文和向量分数各自上限为 1，混合模式以二者之和排序。"""
 
     query_text = serializers.CharField(max_length=4096)
-    top_number = serializers.IntegerField(min_value=1, max_value=10)
+    top_number = serializers.IntegerField(min_value=1, max_value=100)
     search_mode = serializers.ChoiceField(choices=SearchMode.choices, default=SearchMode.EMBEDDING)
     similarity = SimilarityField(max_value=2)
 

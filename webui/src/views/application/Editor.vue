@@ -1,10 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { Button, Checkbox, Form, FormItem, Input, Modal, Select, Spin, Switch, Tag, Textarea, message } from 'ant-design-vue'
+import { Button, Checkbox, Form, FormItem, Input, InputNumber, Modal, Select, Spin, Switch, Tag, Textarea, message } from 'ant-design-vue'
 import { PlusOutlined, ReloadOutlined } from '@ant-design/icons-vue'
 import { defaultPrompt, defaultRetrieval, useJob, type Application, type AppInput, type Resource } from '@/api/application'
-import { listModels, type ModelInfo } from '@/api/settings'
+import { modelChoices, type ModelChoice } from '@/api/application'
+import ModelParameters from './ModelParameters.vue'
+import SpeechOptions from './SpeechOptions.vue'
 import { api } from '@/api/workspace'
 import ChatPanel from '@/components/workspace/ChatPanel.vue'
 import RetrievalDialog from './RetrievalDialog.vue'
@@ -14,22 +16,17 @@ const router = useRouter()
 const { run, busy } = useJob()
 const form = reactive<AppInput>({
   name: '', desc: '', model_id: null, prologue: '', example: ['', ''],
-  dataset_id_list: [], multiple_rounds_dialogue: false, problem_optimization: false,
-  model_setting: { prompt: defaultPrompt }, dataset_setting: defaultRetrieval()
+  type: 'SIMPLE', dataset_id_list: [], multiple_rounds_dialogue: true, dialogue_number: 1, problem_optimization: false,
+  model_setting: { prompt: defaultPrompt, system: '', no_references_prompt: '{question}' }, dataset_setting: defaultRetrieval(),
+  model_params_setting: {}, problem_optimization_prompt: '根据历史对话补全问题（{question}），只输出一个问题，放在 <data></data> 中。',
+  tts_type: 'BROWSER', tts_model_enable: false, stt_model_enable: false
 })
 const datasets = ref<Resource[]>([])
-const models = ref<ModelInfo[]>([])
-// 已绑定的停用或下载中模型保留名称，避免保存其他设置时意外切换模型。
-const modelOptions = computed(() => models.value.map(model => {
-  const status = !model.is_active ? '已停用'
-    : model.status === 'DOWNLOAD' ? '下载中'
-    : model.status === 'ERROR' ? '下载失败' : ''
-  return { value: model.id, label: model.provider + ' · ' + model.name + (status ? '（' + status + '）' : ''), disabled: !!status }
-}))
+const modelOptions = ref<ModelChoice[]>([])
 // 空选项在组件中为 undefined，后端使用 null 表示只检索知识库。
 const selectedModel = computed({
   get: () => form.model_id ?? undefined,
-  set: (value: string | undefined) => { form.model_id = value || null }
+  set: (value: string | undefined) => { form.model_id = value || null; form.model_params_setting = {} }
 })
 const selected = ref<string[]>([])
 const choosing = ref(false)
@@ -42,23 +39,32 @@ const selectedRows = computed(() => datasets.value.filter(row => form.dataset_id
 async function loadSources() {
   const path = id ? '/application/' + id + '/list_dataset' : '/dataset'
   const [available, options] = await Promise.all([
-    api<Resource[]>(path), id ? api<ModelInfo[]>('/application/' + id + '/model') : listModels()
+    api<Resource[]>(path), modelChoices(id, 'LLM')
   ])
   datasets.value = available
-  models.value = options.filter(model => (model.model_type ?? 'LLM') === 'LLM')
+  modelOptions.value = options
 }
 
 /** 不把只读的所有者、创建时间等详情字段回写。 */
 function initialize() {
   return run(async () => {
-    await loadSources()
     if (id) {
       const app = await api<Application>('/application/' + id)
+      if (app.type === 'WORK_FLOW') { await router.replace('/application/' + id + '/workflow'); return }
       form.name = app.name
       form.desc = app.desc ?? ''
       form.model_id = app.model_id
-      form.multiple_rounds_dialogue = app.multiple_rounds_dialogue
-      form.model_setting = app.model_setting ?? { prompt: defaultPrompt }
+      form.dialogue_number = app.dialogue_number ?? (app.multiple_rounds_dialogue ? 3 : 0)
+      form.multiple_rounds_dialogue = form.dialogue_number > 0
+      form.model_setting = { ...form.model_setting, ...app.model_setting }
+      form.model_params_setting = app.model_params_setting ?? {}
+      form.problem_optimization_prompt = app.problem_optimization_prompt || form.problem_optimization_prompt
+      form.tts_model_enable = app.tts_model_enable ?? false
+      form.stt_model_enable = app.stt_model_enable ?? false
+      form.tts_type = app.tts_type || 'BROWSER'
+      form.tts_model_id = app.tts_model_id ?? app.tts_model ?? null
+      form.stt_model_id = app.stt_model_id ?? app.stt_model ?? null
+      form.tts_model_params_setting = app.tts_model_params_setting || {}
       form.dataset_setting = app.dataset_setting ?? defaultRetrieval()
       form.problem_optimization = app.problem_optimization ?? false
       form.icon = app.icon
@@ -68,6 +74,7 @@ function initialize() {
       form.example = [...(app.example ?? [])]
       while (form.example.length < 2) form.example.push('')
     }
+    await loadSources()
     ready.value = true
   })
 }
@@ -79,6 +86,9 @@ function toggleDataset(datasetId: string, check: boolean) {
 
 /** 保存成功后，创建页回到列表，已有应用继续留在编辑页。 */
 function save() {
+  if (form.stt_model_enable && !form.stt_model_id) return message.warning('请选择语音识别模型')
+  if (form.tts_model_enable && form.tts_type === 'TTS' && !form.tts_model_id) return message.warning('请选择语音合成模型')
+  if (form.problem_optimization && !form.problem_optimization_prompt?.trim()) return message.warning('请输入问题优化提示词')
   return run(async () => {
     const body = { ...form, model_id: form.model_id || null, example: form.example.map(value => value.trim()).filter(Boolean) }
     await api(id ? '/application/' + id : '/application', id ? 'PUT' : 'POST', body)
@@ -109,20 +119,31 @@ onMounted(initialize)
             <Select v-model:value="selectedModel" style="flex:1;min-width:180px" allow-clear placeholder="不选模型时直接返回知识库原文"
               :options="modelOptions" />
             <Button title="刷新模型和知识库" @click="run(loadSources)"><ReloadOutlined /></Button>
+            <ModelParameters v-model="form.model_params_setting" :app-id="id" :model-id="form.model_id" />
             <RouterLink to="/template" target="_blank"><PlusOutlined /> 添加模型</RouterLink>
           </div>
         </FormItem>
+        <FormItem label="系统角色">
+          <Textarea v-model:value="form.model_setting.system" placeholder="定义助手的角色和回答要求" :rows="2" />
+        </FormItem>
         <FormItem label="提示词" :name="['model_setting', 'prompt']"
           :rules="[{ required: true, whitespace: true, message: '请输入提示词' }]">
-          <Textarea v-model:value="form.model_setting.prompt" :maxlength="2048" :rows="5" show-count placeholder="请输入提示词" />
+          <Textarea v-model:value="form.model_setting.prompt" :maxlength="102400" :rows="5" show-count placeholder="请输入提示词" />
           <div class="wk-between">
             <small class="wk-muted">{data} 为检索资料，{question} 为用户问题</small>
             <Button type="link" size="small" @click="form.model_setting.prompt = defaultPrompt">恢复默认</Button>
           </div>
         </FormItem>
-        <FormItem label="多轮对话"><Switch v-model:checked="form.multiple_rounds_dialogue" /> 保留最近三轮问答</FormItem>
+        <FormItem label="无引用知识库时的提示词">
+          <Textarea v-model:value="form.model_setting.no_references_prompt" placeholder="使用 {question} 引用用户问题" />
+        </FormItem>
+        <FormItem label="多轮对话">
+          <Switch v-model:checked="form.multiple_rounds_dialogue" @change="form.dialogue_number = $event ? 1 : 0" />
+          <span v-if="form.multiple_rounds_dialogue"> 保留最近 <InputNumber v-model:value="form.dialogue_number" :min="1" :max="100" :precision="0" /> 轮问答</span>
+        </FormItem>
         <FormItem label="问题优化">
           <Switch v-model:checked="form.problem_optimization" /> 由模型结合上下文补全问题后检索
+          <Textarea v-if="form.problem_optimization" v-model:value="form.problem_optimization_prompt" :rows="3" placeholder="请输入问题优化提示词" />
         </FormItem>
         <FormItem label="关联知识库">
           <div class="wk-toolbar">
@@ -135,16 +156,17 @@ onMounted(initialize)
           </div>
         </FormItem>
         <FormItem label="开场白">
-          <Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="1024" :rows="4" />
+          <Textarea v-model:value="form.prologue" placeholder="开始对话时的欢迎语" :maxlength="4096" :rows="4" />
           <small class="wk-muted">支持 Markdown。以「- 」开头的一行会成为可点击的提问。</small>
         </FormItem>
+        <SpeechOptions :settings="form" :app-id="id" />
         <FormItem label="示例">
           <div class="wk-stack">
             <Input v-for="(_, index) in form.example" :key="index" v-model:value="form.example[index]" :maxlength="256" :placeholder="'用户提问示例 ' + (index + 1)" />
           </div>
         </FormItem>
         <div class="wk-toolbar">
-          <Button type="primary" html-type="submit" :disabled="!ready" :loading="busy">{{ id ? '保存' : '创建' }}</Button>
+          <Button type="primary" html-type="submit" :aria-label="id ? '保存' : '创建'" :disabled="!ready" :loading="busy">{{ id ? '保存并发布' : '创建' }}</Button>
           <Button v-if="!id" @click="router.push('/application')">取消</Button>
         </div>
       </Form>

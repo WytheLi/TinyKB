@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Button, Checkbox, Drawer, Empty, Input, InputSearch, List, ListItem, Modal, Popconfirm, Space, Table, Tabs, TabPane, Tag, message } from 'ant-design-vue'
+import { Button, Checkbox, Empty, Input, InputSearch, List, ListItem, Modal, Popconfirm, Space, Spin, Tabs, TabPane, Tag, message } from 'ant-design-vue'
 import { UserAddOutlined } from '@ant-design/icons-vue'
 import { invite, listMembers, permissions, removeMember, searchPeople, updatePermissions } from '@/api/settings'
 import type { Grant, Kind, Matrix, Member, Operation, Person } from '@/api/settings'
@@ -20,15 +20,12 @@ const member = ref<Member>()
 const kind = ref<Kind>('DATASET')
 const grants = ref<Matrix>({ DATASET: [], APPLICATION: [] })
 const tabs: Record<Kind, string> = { DATASET: '数据集', APPLICATION: '应用' }
-const operations: Record<Operation, string> = { MANAGE: '管理', USE: '使用' }
+const operations: Record<Operation, string> = { MANAGE: '管理', USE: '查看' }
 const resourceFilter = ref('')
 // 批量操作只作用于筛选结果，提交时保留另一标签和隐藏资源的勾选状态。
 const current = computed(() => grants.value[kind.value].filter(row =>
   row.name.toLowerCase().includes(resourceFilter.value.trim().toLowerCase())))
-const columns = [
-  { title: '用户名', dataIndex: 'username' }, { title: '邮箱', dataIndex: 'email' },
-  { title: '角色', key: 'role' }, { title: '操作', key: 'actions', width: 190 }
-]
+const savedGrants = ref('')
 
 /** 请求错误由工作区请求层显示，保留当前弹窗以便重试。 */
 async function run(action: () => Promise<void>) {
@@ -38,7 +35,10 @@ async function run(action: () => Promise<void>) {
 }
 onMounted(async () => {
   busy.value = true
-  try { rows.value = await listMembers() } catch { return } finally { busy.value = false }
+  try {
+    rows.value = await listMembers()
+    if (rows.value[0]) configure(rows.value[0])
+  } catch { return } finally { busy.value = false }
 })
 
 /** 支持多次搜索并累积待邀请成员，排除本人和已加入的账户。 */
@@ -61,12 +61,23 @@ function remove(row: Member) {
   return run(async () => {
     await removeMember(row.id)
     rows.value = rows.value.filter(item => item.id !== row.id)
+    if (member.value?.id === row.id) member.value = undefined
     message.success('已移除成员并收回权限')
   })
 }
 function configure(row: Member) {
+  if (saving.value || row.id === member.value?.id) return
+  if (member.value && savedGrants.value !== JSON.stringify(grants.value)) {
+    Modal.confirm({ title: '切换成员并放弃未保存的权限修改？', onOk: () => loadPermissions(row) })
+    return
+  }
+  loadPermissions(row)
+}
+/** 成员之间各自保留完整权限矩阵，加载完成后再切换，避免显示旧授权。 */
+function loadPermissions(row: Member) {
   void run(async () => {
     grants.value = await permissions(row.id)
+    savedGrants.value = JSON.stringify(grants.value)
     resourceFilter.value = ''
     kind.value = 'DATASET'
     member.value = row
@@ -85,8 +96,8 @@ function applyGrants() {
   const id = member.value?.id
   if (!id) return
   void run(async () => {
-    await updatePermissions(id, [...grants.value.DATASET, ...grants.value.APPLICATION])
-    member.value = undefined
+    grants.value = await updatePermissions(id, [...grants.value.DATASET, ...grants.value.APPLICATION])
+    savedGrants.value = JSON.stringify(grants.value)
     message.success('权限已更新')
   })
 }
@@ -101,19 +112,6 @@ function applyGrants() {
         <UserAddOutlined /> 添加成员
       </Button>
     </div>
-    <Table :columns="columns" row-key="id" :data-source="filteredMembers" :loading="busy" :scroll="{ x: 620 }" :pagination="{ hideOnSinglePage: true }">
-      <template #bodyCell="{ column, record }">
-        <Tag v-if="column.key === 'role'" :color="record.type === 'manage' ? 'cyan' : undefined">
-          {{ record.type === 'manage' ? '所有者' : '成员' }}
-        </Tag>
-        <Space v-if="column.key === 'actions'">
-          <Button type="link" size="small" @click="configure(record as Member)">{{ record.id === 'root' ? '查看权限' : '权限设置' }}</Button>
-          <Popconfirm v-if="record.id !== 'root'" title="移除成员并收回全部权限？" @confirm="remove(record as Member)">
-            <Button type="link" danger size="small">移除</Button>
-          </Popconfirm>
-        </Space>
-      </template>
-    </Table>
     <Modal v-model:open="adding" title="添加成员" :confirm-loading="saving" :ok-button-props="{ disabled: !chosen.length }" @ok="addMembers">
       <InputSearch v-model:value="term" placeholder="输入完整用户名或邮箱" enter-button="查找" :loading="saving" @search="lookup" />
       <List v-if="results?.length" :data-source="results">
@@ -128,7 +126,27 @@ function applyGrants() {
       <p class="wk-muted">已选择 {{ chosen.length }} 人，可继续搜索添加</p>
       <Tag v-for="(person, index) in chosen" :key="person.id" closable @close="chosen.splice(index, 1)">{{ person.username }}</Tag>
     </Modal>
-    <Drawer :open="!!member" :title="member?.username + ' 的权限'" :width="540" @close="member = undefined">
+    <Spin :spinning="busy">
+    <div class="team-grid">
+      <aside class="members">
+        <Empty v-if="!filteredMembers.length" description="没有匹配的成员" />
+        <div v-for="row in filteredMembers" :key="row.id" class="person" :class="{ active: row.id === member?.id }">
+          <button class="person-name" @click="configure(row)">
+            <strong>{{ row.username }}</strong>
+            <Tag v-if="row.id === 'root'" color="cyan">所有者</Tag>
+            <small>{{ row.email }}</small>
+          </button>
+          <div class="person-actions">
+            <Button type="link" size="small" @click="configure(row)">{{ row.id === 'root' ? '查看权限' : '权限设置' }}</Button>
+            <Popconfirm v-if="row.id !== 'root'" title="移除成员并收回全部权限？" @confirm="remove(row)">
+              <Button type="link" danger size="small">移除</Button>
+            </Popconfirm>
+          </div>
+        </div>
+      </aside>
+      <Empty v-if="!member" description="选择成员查看权限" />
+      <section v-else class="permissions">
+      <strong>{{ member.username }} 的权限</strong>
       <Tabs v-model:active-key="kind" @change="resourceFilter = ''">
         <TabPane v-for="(label, key) in tabs" :key="key" :tab="label" />
       </Tabs>
@@ -148,18 +166,29 @@ function applyGrants() {
             :disabled="member?.id === 'root'" @change="toggle([row], op, $event.target.checked)" />
         </div>
       </template>
-      <template #footer>
+      <footer class="permission-actions">
         <Space>
-          <Button @click="member = undefined">关闭</Button>
+          <Button v-if="member.id !== 'root'" :disabled="saving" @click="grants = JSON.parse(savedGrants)">撤销修改</Button>
           <Button v-if="member?.id !== 'root'" type="primary" :loading="saving" @click="applyGrants">保存</Button>
         </Space>
-      </template>
-    </Drawer>
+      </footer>
+      </section>
+    </div>
+    </Spin>
   </section>
 </template>
 
 <style scoped>
 .wk-toolbar { margin-bottom: 18px; flex-wrap: wrap; gap: 12px; }
 .grant { display: grid; grid-template-columns: minmax(0,1fr) 76px 76px; border-bottom: 1px solid #eef1f3; padding: 14px 8px; overflow-wrap: anywhere; }
-.heading { background: #f6f9f8; }
+.heading { position: sticky; z-index: 1; top: 0; background: #f6f9f8; }
+.team-grid { display: grid; grid-template-columns: minmax(240px, 28%) minmax(0, 1fr); gap: 28px; }
+.members, .permissions { max-height: 65vh; overflow: auto; }
+.person { padding: 12px; border-radius: 8px; margin-bottom: 6px; border: 1px solid #eef1f3; }
+.person.active { background: #edf8f7; border-color: #9dd8d1; }
+.person-name { cursor: pointer; text-align: left; color: inherit; font: inherit; width: 100%; border: none; background: none; overflow-wrap: anywhere; }
+.person-name small { display: block; color: #52606e; }
+.person-actions, .permission-actions { display: flex; justify-content: space-between; margin-top: 8px; }
+.permission-actions { position: sticky; bottom: 0; background: white; justify-content: flex-end; padding: 10px 0; }
+@media (max-width: 760px) { .team-grid { grid-template-columns: 1fr; } .members { max-height: 26vh; } }
 </style>

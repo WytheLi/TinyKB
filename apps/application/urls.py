@@ -3,7 +3,9 @@
 from django.urls import path
 
 from . import chat_views
+from . import invocation
 from . import views
+from . import workflow_views as workflow
 
 app_name = 'application'
 APP = 'application/<uuid:application_id>'
@@ -15,6 +17,20 @@ STATS = APP + '/statistics/'
 PAGE = '/<int:current_page>/<int:page_size>'
 
 urlpatterns = [
+    path('application/chat_workflow/open', workflow.PreviewFlow.as_view(), name='preview_flow'),
+    path(APP + '/publish', workflow.Publish.as_view(), name='publish'),
+    path(APP + '/work_flow_version', workflow.Versions.as_view(), name='versions'),
+    path(APP + '/work_flow_version' + PAGE, workflow.VersionPage.as_view(), name='version_page'),
+    path(APP + '/work_flow_version/<uuid:work_flow_version_id>', workflow.Snapshot.as_view(), name='version'),
+    path(APP + '/model_params_form/<uuid:model_id>', workflow.ModelParameters.as_view(), name='model_params'),
+    path(APP + '/function_lib', workflow.Functions.as_view(), name='functions'),
+    path(APP + '/function_lib/<uuid:function_lib_id>', workflow.FunctionDetail.as_view(), name='function_detail'),
+    path(APP + '/speech_to_text', invocation.SpeechToText.as_view(), name='stt'),
+    path(APP + '/text_to_speech', invocation.TextToSpeech.as_view(), name='tts'),
+    path(APP + '/play_demo_text', invocation.DemoVoice.as_view(), name='demo_voice'),
+    path(APP + '/chat/completions', invocation.Completions.as_view(), name='completions'),
+    path(APP + '/chat/client' + PAGE, invocation.ClientHistory.as_view(), name='client_history'),
+    path(APP + '/chat/client/<uuid:chat_id>', invocation.ClientDelete.as_view(), name='client_delete'),
     path('application', views.Applications.as_view(), name='application'),
     path('application/profile', views.Profile.as_view(), name='profile'),
     path('application/embed', views.Embed.as_view(), name='embed'),

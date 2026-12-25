@@ -24,6 +24,7 @@ from core.swagger_schema import ErrorResponse
 from . import schema
 from .authentication import ApplicationAuth
 from .authentication import application_for
+from .authentication import participant
 from .chat import chat_key
 from .chat import open_chat
 from .chat import stream_answer
@@ -131,14 +132,35 @@ class LogDetail(ManagementView):
         return StandardResponse(data=True)
 
 
+def history_for(request, app, chat_id):
+    """访客历史只展示本人问答，来源、提示词和内部执行详情分别控制。"""
+    auth = request.auth
+    if isinstance(auth, ApplicationAuth) and auth.public:
+        if (
+            not auth.link.show_history
+            or not Chat.objects.filter(
+                application=app, pk=chat_id, is_deleted=False, participant=participant(request)
+            ).exists()
+        ):
+            raise PermissionDenied('无权访问此会话')
+    return record_list(app, chat_id)
+
+
+def history_serializer(request):
+    """公开响应始终排除调试详情，按分享开关隐藏检索结果。"""
+    from functools import partial
+
+    return partial(RecordSerializer, context={'auth': request.auth})
+
+
 class Records(InvocationView):
     """问答明细。"""
 
     @extend_schema(tags=['对话日志'], summary='查询问答记录', responses=schema.RECORDS)
     def get(self, request, application_id, chat_id):
         """按生成顺序返回记录。"""
-        app = application_for(request, application_id, logs=True)
-        return serialized_list(record_list(app, chat_id), RecordSerializer)
+        app = application_for(request, application_id)
+        return serialized_list(history_for(request, app, chat_id), history_serializer(request))
 
 
 class RecordPage(InvocationView):
@@ -153,8 +175,10 @@ class RecordPage(InvocationView):
     )
     def get(self, request, application_id, chat_id, current_page, page_size):
         """按会话和轮次返回记录。"""
-        app = application_for(request, application_id, logs=True)
-        return serialized_list(record_list(app, chat_id), RecordSerializer, current_page, page_size)
+        app = application_for(request, application_id)
+        return serialized_list(
+            history_for(request, app, chat_id), history_serializer(request), current_page, page_size
+        )
 
 
 class Vote(InvocationView):
@@ -231,9 +255,9 @@ class RecordDetail(InvocationView):
         record = get_record(app, chat_id, chat_record_id)
         auth = request.auth
         if isinstance(auth, ApplicationAuth) and auth.public:
-            if not auth.link.show_source or auth.participant != record.chat.participant:
+            if not auth.link.show_source or auth.participant != record.chat.participant or record.chat.is_deleted:
                 raise PermissionDenied('无权查看知识来源')
-        return StandardResponse(data=RecordSerializer(record).data)
+        return StandardResponse(data=history_serializer(request)(record).data)
 
 
 class Export(ManagementView):
@@ -246,6 +270,15 @@ class Export(ManagementView):
         """仅工作区用户可以批量导出。"""
         app = application_for(request, application_id, logs=True)
         return export_logs(app, validated(LogQuery, request.query_params))
+
+    @extend_schema(
+        tags=['对话日志'], summary='按筛选条件或会话编号导出', request=LogQuery, responses={200: OpenApiTypes.BINARY}
+    )
+    def post(self, request, application_id):
+        """旧客户端继续支持 GET，新客户端可选择部分会话。"""
+        app = application_for(request, application_id, logs=True)
+        data = {**request.query_params.dict(), **request.data} if isinstance(request.data, dict) else request.data
+        return export_logs(app, validated(LogQuery, data))
 
 
 class Statistics(ManagementView):

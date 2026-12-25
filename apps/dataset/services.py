@@ -16,9 +16,11 @@ from rest_framework.exceptions import ValidationError
 from apps.application.models import Application
 from apps.application.models import ApplicationDatasetMapping
 from apps.embedding.models import Embedding
-from apps.embedding.services import index_rows
+from apps.embedding.services import batch_index
 from apps.embedding.services import reindex
+from apps.setting import providers
 from apps.setting.access import visible
+from apps.setting.models import Model
 from apps.setting.models import TeamMemberPermission
 
 from .models import Dataset
@@ -64,7 +66,9 @@ def dataset_data(dataset, user=None, *, include_documents=False):
     """序列化知识库，详情仅附加操作者有权维护的应用编号。"""
     if not hasattr(dataset, 'document_count'):
         dataset = annotated_datasets().get(pk=dataset.pk)
-    result = fields(dataset, 'name', 'desc', 'user_id', 'type', 'meta', 'char_length', 'document_count')
+    result = fields(
+        dataset, 'embedding_mode_id', 'name', 'desc', 'user_id', 'type', 'meta', 'char_length', 'document_count'
+    )
     result['application_mapping_count'] = dataset.application_mapping_count or 0
     if user:
         linked = available_applications(dataset, user).filter(datasets=dataset)
@@ -138,11 +142,34 @@ def available_applications(dataset, user):
     return apps.filter(Q(user_id=dataset.user_id) | Q(user_id__in=owners))
 
 
+def available_models(user, model_type):
+    """限制为当前用户可使用且已就绪的指定类型模型。"""
+    return visible(
+        Model.objects.filter(is_active=True, status=Model.Status.SUCCESS, model_type=model_type), user, 'MODEL'
+    ).order_by('name', 'pk')
+
+
+def checked_model(user, model_id, model_type='EMBEDDING'):
+    """用户输入的模型编号只在授权范围内解析，空向量模型继续使用内置方案。"""
+    if model_id is None and model_type == 'EMBEDDING':
+        return None
+    model = available_models(user, model_type).filter(pk=model_id).first()
+    if not model:
+        raise ValidationError('指定模型不可用或无权访问')
+    providers.check_model(model, model_type)
+    return model
+
+
 @transaction.atomic
 def create_dataset(data, user):
     """一次性导入知识库及所有文档。"""
     dataset = Dataset.objects.create(
-        name=data['name'], desc=data.get('desc', ''), user=user, created_by=user, updated_by=user
+        name=data['name'],
+        desc=data.get('desc', ''),
+        user=user,
+        created_by=user,
+        updated_by=user,
+        embedding_mode=checked_model(user, data.get('embedding_mode_id')),
     )
     create_documents(dataset, data.get('documents', []), user)
     return dataset
@@ -154,6 +181,9 @@ def edit_dataset(dataset, data, user):
     dataset = Dataset.objects.select_for_update().get(pk=dataset.pk)
     if dataset.type == Type.WEB and 'meta' in data and not data['meta'].get('source_url'):
         raise ValidationError('Web 站点需要指定来源地址')
+    changed = 'embedding_mode_id' in data and data['embedding_mode_id'] != dataset.embedding_mode_id
+    if changed:
+        dataset.embedding_mode = checked_model(user, data['embedding_mode_id'])
     for key in ('name', 'desc', 'meta'):
         if key in data:
             setattr(dataset, key, data[key])
@@ -173,6 +203,13 @@ def edit_dataset(dataset, data, user):
                 for pk in requested - existing
             ]
         )
+    if changed or 'application_id_list' in data:
+        # 双向维护关联时执行相同约束，避免同一应用使用互不兼容的向量。
+        others = Dataset.objects.filter(applications__in=dataset.applications.all()).exclude(pk=dataset.pk)
+        if others.exclude(embedding_mode_id=dataset.embedding_mode_id).exists():
+            raise ValidationError('同一应用关联的知识库需要使用相同的向量模型')
+    if changed:
+        reindex(dataset.paragraphs.select_for_update().order_by('pk'))
     return dataset
 
 
@@ -215,7 +252,7 @@ def link_rows(paragraphs, user):
     dataset_id = paragraphs[0][0].dataset_id
     problems = resolve_problems(dataset_id, (item for _, items in paragraphs for item in items), user)
     links = []
-    vectors = []
+    sources = []
     for paragraph, items in paragraphs:
         related = {}
         for item in items:
@@ -227,18 +264,19 @@ def link_rows(paragraphs, user):
             ProblemParagraphMapping(paragraph=paragraph, problem=problem, created_by=user, updated_by=user)
             for problem in related.values()
         )
-        vectors.extend(index_rows(paragraph, related.values()))
+        sources.append((paragraph, related.values()))
     ProblemParagraphMapping.objects.bulk_create(links, batch_size=200)
-    Embedding.objects.bulk_create(vectors, batch_size=100)
+    Embedding.objects.bulk_create(batch_index(sources), batch_size=100)
 
 
 def insert_paragraphs(document_rows, user):
     """跨文档按批写入正文、问题和索引，限制同时驻留内存的向量数量。"""
     paragraphs = []
-    for batch in batched(document_rows, 100):
+    for batch in batched(enumerate(document_rows), 100):
         current = []
-        for document, row in batch:
+        for position, (document, row) in batch:
             paragraph = Paragraph(
+                position=position,
                 dataset_id=document.dataset_id,
                 document=document,
                 title=row.get('title') or '',

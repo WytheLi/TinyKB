@@ -3,6 +3,56 @@ import { message } from 'ant-design-vue'
 import { ApiError, request } from '@/request'
 import { useUserStore } from '@/stores/user'
 import { api, reportError } from './workspace'
+import type { Flow } from '@/views/application/workflow'
+import type { ModelInfo } from './settings'
+
+export type ParametersMap = Record<string, string | number | boolean | null>
+export interface InputField {
+  field: string; label: string; input_type?: 'TextInput' | 'SingleSelect' | 'DatePicker'
+  default_value?: string; required: boolean; attrs?: Record<string, unknown>
+  option_list?: { key: string; value: string }[]
+}
+export interface SpeechSettings {
+  tts_type?: 'BROWSER' | 'TTS'
+  tts_model_id?: string | null
+  stt_model_id?: string | null
+  tts_model_enable?: boolean
+  stt_model_enable?: boolean
+  tts_model_params_setting?: ParametersMap
+}
+export type ModelKind = 'LLM' | 'STT' | 'TTS' | 'RERANKER'
+export interface ModelChoice { label: string; value: string; disabled: boolean }
+
+/** 按应用归属获取模型，保留已停用模型名称，避免编辑其他设置意外改变绑定。 */
+export async function modelChoices(id: string | undefined, kind: ModelKind): Promise<ModelChoice[]> {
+  const path = id ? '/application/' + id + '/model' : '/model'
+  const result = await api<ModelInfo[]>(path, 'GET', undefined, kind === 'LLM' ? undefined : { model_type: kind })
+  return result.filter(m => (m.model_type || 'LLM') === kind).map(m => {
+    const status = !m.is_active ? '已停用' : m.status === 'DOWNLOAD' ? '下载中'
+      : m.status === 'ERROR' ? '下载失败' : m.status && m.status !== 'SUCCESS' ? '下载暂停' : ''
+    return { value: m.id, label: m.provider + ' · ' + m.name + (status ? '（' + status + '）' : ''), disabled: !!status }
+  })
+}
+
+/** 语音与导出均返回二进制文件，失败时仍走项目标准 JSON 错误处理。 */
+export async function applicationFile(path: string, body: unknown, token?: string, signal?: AbortSignal) {
+  const auth = token ?? useUserStore().token
+  try {
+    const response = await fetch('/api' + path, {
+      method: 'POST', signal, credentials: 'omit',
+      headers: { 'Content-Type': 'application/json', Authorization: (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + auth },
+      body: JSON.stringify(body)
+    })
+    if (!response.ok || /json|text\/html/i.test(response.headers.get('content-type') || '')) {
+      const error = await response.json().catch(() => null)
+      throw new ApiError(error?.message || '无法获取文件', response.status)
+    }
+    return await response.blob()
+  } catch (error) {
+    if (!signal?.aborted) await reportError(error, token === undefined ? auth : undefined)
+    throw error
+  }
+}
 
 export interface Resource { id: string; name: string; desc?: string; user_id?: string | number }
 export interface RetrievalSettings {
@@ -25,22 +75,34 @@ export const defaultPrompt = '已知信息：\n{data}\n回答要求：\n' +
   '请基于资料使用与问题相同的语言回答，不要提及 <data> 标签。未找到相关信息时请说明并建议咨询技术支持或查阅官方文档。' +
   '使用 Markdown 排版，完整保留相关图片、链接和代码。\n问题：\n{question}'
 
-export interface AppInput {
+export interface AppInput extends SpeechSettings {
+  type?: 'SIMPLE' | 'WORK_FLOW'
+  work_flow?: Flow
+  dialogue_number?: number
+  problem_optimization_prompt?: string
+  model_params_setting?: ParametersMap
+  user_input_field_list?: InputField[]
+  api_input_field_list?: InputField[]
+  show_history?: boolean
   name: string
   desc: string
   model_id: string | null
   multiple_rounds_dialogue: boolean
   problem_optimization: boolean
   dataset_setting: RetrievalSettings
-  model_setting: { prompt: string }
+  model_setting: { prompt: string; system?: string; no_references_prompt?: string }
   icon?: string
   show_source?: boolean
   dataset_id_list: string[]
   prologue: string
   example: string[]
 }
-export interface Application extends AppInput { id: string; user_id: string | number; update_time: string }
+export interface Application extends AppInput {
+  id: string; user_id: string | number; update_time: string; is_publish?: boolean
+  stt_model?: string; tts_model?: string; clean_time?: number
+}
 export interface LinkInfo {
+  authentication?: boolean; show_history?: boolean; password?: string
   access_token: string; is_active: boolean; access_num: number; white_active: boolean; white_list: string[]; show_source: boolean
 }
 export interface KeyInfo {
@@ -59,6 +121,8 @@ export interface ChatRecord {
   padding_problem_text?: string
   run_time?: number
   operate?: boolean
+  execution_details?: Record<string, Record<string, unknown>>
+  form_data?: Record<string, string>
 }
 export interface Paragraph {
   id: string
@@ -113,7 +177,7 @@ export function chatURL(link: LinkInfo) {
 export async function chatApi<T>(path: string, token?: string, body?: unknown, method = body ? 'POST' : 'GET') {
   if (token === undefined) return api<T>(path, method, body)
   try {
-    const result = await request<T>(path, { token, method: method as 'POST' | 'GET' | 'PUT', data: body })
+    const result = await request<T>(path, { token, method: method as 'POST' | 'GET' | 'PUT' | 'DELETE', data: body })
     return result.data
   } catch (error) {
     await reportError(error)
@@ -123,7 +187,8 @@ export async function chatApi<T>(path: string, token?: string, body?: unknown, m
 
 /** 流消息以空行分隔。缓冲分片使中文多字节字符和跨网络包的事件可完整解析。 */
 export async function streamAnswer(
-  chatId: string, prompt: string, record: ChatRecord, signal: AbortSignal, publicToken?: string, regenerate = false
+  chatId: string, prompt: string, record: ChatRecord, signal: AbortSignal, publicToken?: string, regenerate = false,
+  formData?: Record<string, string>
 ) {
   const token = publicToken ?? useUserStore().token
   try {
@@ -136,7 +201,7 @@ export async function streamAnswer(
         Accept: 'text/event-stream',
         Authorization: (import.meta.env.VITE_JWT_AUTH_HEADER_PREFIX || 'JWT') + ' ' + token
       },
-      body: JSON.stringify({ message: prompt, stream: true, re_chat: regenerate })
+      body: JSON.stringify({ message: prompt, stream: true, re_chat: regenerate, form_data: formData })
     })
     if (!response.ok || !response.body || response.headers.get('content-type')?.includes('json')) {
       const data = await response.json().catch(() => null)
@@ -155,8 +220,10 @@ export async function streamAnswer(
             .map(line => line.slice(5).trimStart()).join('\n')
           if (!payload) continue
           const chunk = JSON.parse(payload)
-          if (chunk.error) throw new ApiError(chunk.error, 500)
           if (chunk.id) record.id = chunk.id
+          // 失败帧也包含执行明细，调试抽屉应保留报错节点及已完成的上游步骤。
+          if (chunk.execution_details && typeof chunk.execution_details === 'object') record.execution_details = chunk.execution_details
+          if (chunk.error) throw new ApiError(chunk.error, 500)
           if (chunk.operate !== undefined) record.operate = chunk.has_sources ?? chunk.operate
           if (chunk.paragraph_list) record.paragraph_list = chunk.paragraph_list
           if (chunk.padding_problem_text) record.padding_problem_text = chunk.padding_problem_text

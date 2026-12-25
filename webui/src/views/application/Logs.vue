@@ -4,13 +4,11 @@ import { useRoute } from 'vue-router'
 import { Button, Drawer, Empty, Input, InputSearch, Modal, Pagination, Popconfirm, Select, Spin, Table, Tag, Textarea, message } from 'ant-design-vue'
 import { CopyOutlined, DislikeOutlined, LikeOutlined } from '@ant-design/icons-vue'
 import { api, mergePage, type Page } from '@/api/workspace'
-import { copyText, useJob, type Resource, type ChatRecord, type Paragraph } from '@/api/application'
+import { applicationFile, copyText, useJob, type Application, type Resource, type ChatRecord, type Paragraph } from '@/api/application'
 import Answer from '@/components/workspace/Answer.vue'
 import SourceList from '@/components/workspace/SourceList.vue'
-import { InputNumber, RadioButton, RadioGroup } from 'ant-design-vue'
-import { exportExcel } from '@/request'
-import { useUserStore } from '@/stores/user'
-import { reportError } from '@/api/workspace'
+import ExecutionDetail from '@/components/workspace/ExecutionDetail.vue'
+import { InputNumber, RadioButton, RadioGroup, RangePicker } from 'ant-design-vue'
 
 interface ChatLog {
   id: string
@@ -22,7 +20,8 @@ interface ChatLog {
   create_time: string
 }
 
-const base = '/application/' + useRoute().params.id + '/chat'
+const path = '/application/' + useRoute().params.id
+const base = path + '/chat'
 const columns = [
   { title: '摘要', key: 'summary', ellipsis: true },
   { title: '对话提问数', dataIndex: 'chat_record_count', width: 115 },
@@ -34,22 +33,46 @@ const columns = [
 const ranges = [7, 30, 90, 183].map(value => ({ value, label: value === 183 ? '过去半年' : '过去' + value + '天' }))
 const { busy, run } = useJob()
 const days = ref(7)
+const range = ref<[string, string]>()
+const selectedIds = ref<string[]>([])
+const retention = ref(180)
+const retentionOpen = ref(false)
 const keyword = ref('')
 const minStar = ref<number>()
 const minTrample = ref<number>()
 const comparer = ref('and')
 const filterOpen = ref(false)
 const filters = computed(() => ({
-  history_day: days.value, abstract: keyword.value.trim() || undefined,
+  history_day: range.value?.length ? undefined : days.value, abstract: keyword.value.trim() || undefined,
+  start_time: range.value?.[0], end_time: range.value?.[1],
   min_star: minStar.value ?? undefined, min_trample: minTrample.value ?? undefined, comparer: comparer.value
 }))
 
-/** 下载当前筛选条件下的所有会话，使用工作区凭证并复用统一错误处理。 */
+/** 筛选条件与列表一致，勾选会话后仅导出对应记录。 */
 function download() {
-  const token = useUserStore().token
   void run(async () => {
-    try { await exportExcel('对话日志.xlsx', base + '/export', filters.value, { token }) }
-    catch (error) { await reportError(error, token) }
+    const params = new URLSearchParams()
+    for (const [key, value] of Object.entries(filters.value)) if (value != null) params.set(key, String(value))
+    const file = await applicationFile(base + '/export?' + params, { select_ids: selectedIds.value })
+    const link = document.createElement('a')
+    link.href = URL.createObjectURL(file)
+    link.download = '对话日志.xlsx'
+    link.click()
+    window.setTimeout(() => URL.revokeObjectURL(link.href), 1000)
+  })
+}
+
+/** 修改保留天数时只发送该字段，避免覆盖正在编辑的应用配置。 */
+function configureRetention(save = false) {
+  void run(async () => {
+    if (!save) {
+      retention.value = (await api<Application>(path)).clean_time ?? 180
+      retentionOpen.value = true
+      return
+    }
+    await api(path, 'PUT', { clean_time: retention.value })
+    retentionOpen.value = false
+    message.success('日志保留时间已更新')
   })
 }
 const rows = ref<ChatLog[]>([])
@@ -69,6 +92,7 @@ const recordBase = computed(() => base + '/' + activeId.value + '/chat_record')
 async function load(next = 1, size = pageSize.value) {
   const result = await api<Page<ChatLog>>(base + '/' + next + '/' + size, 'GET', undefined, filters.value)
   rows.value = result.records
+  selectedIds.value = []
   total.value = result.total
   page.value = result.current
   pageSize.value = result.size
@@ -81,7 +105,9 @@ function changePage(next: number, size: number) {
 
 /** 整行可打开对话，操作栏的按钮单独处理点击事件。 */
 function clickableRow(_row: unknown, index?: number) {
-  return { class: 'log-row', onClick: () => { if (index !== undefined) show(index) } }
+  return { class: 'log-row', onClick: (event: MouseEvent) => {
+    if (index !== undefined && !(event.target as HTMLElement).closest('.ant-table-selection-column')) show(index)
+  } }
 }
 
 /** 打开、前后切换或追加同一会话的问答明细。 */
@@ -183,10 +209,13 @@ onMounted(() => run(() => load()))
     <div class="wk-between">
       <h1>对话日志</h1>
       <div class="wk-toolbar">
-        <Select v-model:value="days" :options="ranges" :disabled="busy" style="width:128px" @change="run(() => load())" />
+        <Select :value="range?.length ? undefined : days" :options="ranges" :disabled="busy" placeholder="自定义"
+          style="width:128px" @change="days = Number($event); range = undefined; run(() => load())" />
+        <RangePicker v-model:value="range" value-format="YYYY-MM-DD" :disabled="busy" @change="run(() => load())" />
         <InputSearch v-model:value="keyword" allow-clear :disabled="busy" placeholder="搜索摘要" style="width:220px" @search="run(() => load())" />
         <Button @click="filterOpen = !filterOpen">反馈筛选</Button>
-        <Button :loading="busy" @click="download">导出日志</Button>
+        <Button :loading="busy" @click="download">{{ selectedIds.length ? '导出选中 (' + selectedIds.length + ')' : '导出日志' }}</Button>
+        <Button :disabled="busy" @click="configureRetention()">自动清理</Button>
       </div>
     </div>
     <div v-if="filterOpen" class="wk-toolbar" style="margin-bottom: 16px">
@@ -198,7 +227,8 @@ onMounted(() => run(() => load()))
       <Button type="primary" :disabled="busy" @click="run(() => load())">筛选</Button>
       <Button :disabled="busy" @click="minStar = undefined; minTrample = undefined; comparer = 'and'; run(() => load())">重置</Button>
     </div>
-    <Table :columns="columns" :data-source="rows" :custom-row="clickableRow" row-key="id" :loading="busy" :pagination="false" :scroll="{ x: 860 }">
+    <Table :columns="columns" :data-source="rows" :custom-row="clickableRow" row-key="id" :loading="busy" :pagination="false"
+      :row-selection="{ selectedRowKeys: selectedIds, onChange: keys => selectedIds = keys.map(String) }" :scroll="{ x: 860 }">
       <template #bodyCell="{ column, record, index }">
         <Button v-if="column.key === 'summary'" type="link" @click.stop="show(index)">{{ record.abstract || '查看对话' }}</Button>
         <span v-else-if="column.key === 'votes'">
@@ -212,6 +242,11 @@ onMounted(() => run(() => load()))
     </Table>
     <Pagination class="wk-page" :current="page" :page-size="pageSize" :total="total" show-size-changer :disabled="busy" @change="changePage" />
   </section>
+  <Modal v-model:open="retentionOpen" title="自动清理" :confirm-loading="busy" :ok-button-props="{ disabled: retention == null }"
+    @ok="configureRetention(true)">
+    <label>日志保留 <InputNumber v-model:value="retention" :min="0" :max="36500" :precision="0" /> 天</label>
+    <p class="wk-muted">超过保留期的对话将被自动清理。填 0 表示永久保留。</p>
+  </Modal>
   <Drawer v-model:open="drawer" :width="'min(700px, 100vw)'" title="对话详情">
     <template #extra>
       <Button :disabled="busy || active < 0 || position <= 0" @click="show(active - 1)">上一条</Button>
@@ -225,6 +260,7 @@ onMounted(() => run(() => load()))
         <Answer :text="row.answer_text" />
         <div class="wk-toolbar">
           <SourceList v-if="row.paragraph_list?.length" :record="row" />
+          <ExecutionDetail :record="row" />
           <span v-if="row.run_time != null" class="wk-muted">{{ row.run_time.toFixed(2) }} 秒</span>
           <span class="wk-muted">{{ (row.message_tokens || 0) + (row.answer_tokens || 0) }} tokens</span>
           <Tag v-if="row.vote_status === '0'" color="green">赞同</Tag>

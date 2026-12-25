@@ -20,6 +20,7 @@ urlpatterns = [
     path('api/', include('apps.setting.urls')),
     path('api/', include('apps.dataset.urls')),
     path('api/', include('apps.application.urls')),
+    path('api/', include('apps.function_lib.urls')),
     # 公共路由包含未知接口和前端深链接的兜底规则，必须放在所有业务应用之后。
     path('', include('apps.common.urls')),
 ]

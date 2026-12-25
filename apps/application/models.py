@@ -61,7 +61,23 @@ class Application(ApplicationEntity):
     dataset_setting = models.JSONField(default=default_dataset_setting)
     model_setting = models.JSONField(default=default_model_setting)
     problem_optimization = models.BooleanField(default=False)
-    prologue = models.CharField(max_length=1024, default='', blank=True)
+    prologue = models.CharField(max_length=4096, default='', blank=True)
+    type = models.CharField(max_length=16, choices=[('SIMPLE', '简易'), ('WORK_FLOW', '工作流')], default='SIMPLE')
+    # 设计器只编辑草稿。对外调用从最后一次发布的版本中读取流程。
+    work_flow = models.JSONField(default=dict, blank=True)
+    model_params_setting = models.JSONField(default=dict, blank=True)
+    problem_optimization_prompt = models.TextField(default='', blank=True)
+    tts_model = models.ForeignKey(
+        'setting.Model', on_delete=models.SET_NULL, null=True, blank=True, related_name='tts_apps'
+    )
+    stt_model = models.ForeignKey(
+        'setting.Model', on_delete=models.SET_NULL, null=True, blank=True, related_name='stt_apps'
+    )
+    tts_model_params_setting = models.JSONField(default=dict, blank=True)
+    stt_model_enable = models.BooleanField(default=False)
+    tts_model_enable = models.BooleanField(default=False)
+    tts_type = models.CharField(max_length=20, default='BROWSER')
+    clean_time = models.PositiveIntegerField(default=180)
     example = models.JSONField(default=list, blank=True)
     dialogue_number = models.PositiveSmallIntegerField(default=0)
     model = models.ForeignKey('setting.Model', on_delete=models.SET_NULL, null=True, blank=True)
@@ -74,6 +90,22 @@ class Application(ApplicationEntity):
 
         db_table = 'application'
         ordering = ['-created_at', 'id']
+
+
+class WorkFlowVersion(ApplicationEntity):
+    """发布时保存完整节点图及发布人快照，后续只允许更名。"""
+
+    application = models.ForeignKey(Application, on_delete=models.CASCADE, related_name='versions')
+    name = models.CharField(max_length=128)
+    publish_user_name = models.CharField(max_length=150)
+    work_flow = models.JSONField()
+
+    class Meta:
+        """最新发布的快照优先，改名不会改变生效顺序。"""
+
+        db_table = 'application_work_flow_version'
+        ordering = ['-created_at', '-id']
+        indexes = [models.Index(fields=['application', '-created_at'], name='flow_latest_idx')]
 
 
 class ApplicationDatasetMapping(ApplicationEntity):
@@ -116,6 +148,9 @@ class ApplicationAccessToken(BaseModel):
     white_active = models.BooleanField(default=False)
     white_list = models.JSONField(default=list, blank=True)
     show_source = models.BooleanField(default=False)
+    show_history = models.BooleanField(default=True)
+    authentication = models.BooleanField(default=False)
+    password_hash = models.CharField(max_length=256, blank=True, default='')
 
     class Meta:
         """每个应用仅有一条公开访问配置。"""
@@ -145,6 +180,7 @@ class Chat(ApplicationEntity):
     abstract = models.CharField(max_length=1024)
     client_id = models.UUIDField(null=True)
     participant = models.CharField(max_length=96)
+    is_deleted = models.BooleanField(default=False)
 
     class Meta:
         """查询日志时按应用和创建日期筛选。"""
@@ -167,7 +203,7 @@ class ChatRecord(ApplicationEntity):
 
     chat = models.ForeignKey(Chat, on_delete=models.CASCADE, related_name='records')
     index = models.PositiveIntegerField()
-    problem_text = models.CharField(max_length=1024)
+    problem_text = models.TextField(max_length=102400)
     answer_text = models.TextField()
     message_tokens = models.PositiveIntegerField(default=0)
     answer_tokens = models.PositiveIntegerField(default=0)

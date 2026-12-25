@@ -2,7 +2,7 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { Button, Card, Empty, InputSearch, Pagination, Popconfirm, Space, Spin, Tag, message } from 'ant-design-vue'
-import { DatabaseOutlined, GlobalOutlined, PlusOutlined } from '@ant-design/icons-vue'
+import { DownloadOutlined, ReloadOutlined, DatabaseOutlined, GlobalOutlined, PlusOutlined } from '@ant-design/icons-vue'
 import * as datasets from '@/api/datasets'
 import type { Dataset } from '@/api/datasets'
 
@@ -31,6 +31,17 @@ async function load(next = 1, count = size.value) {
     size.value = data.size
   } catch { return } finally { if (current === query) busy.value = false }
 }
+/** 全库重建后刷新列表，避免在同一知识库重复提交。 */
+async function rebuild(item: Dataset) {
+  if (busy.value) return
+  busy.value = true
+  try {
+    await datasets.rebuild(item.id)
+    await load(page.value)
+    message.success('知识库向量已更新')
+  } catch { return } finally { busy.value = false }
+}
+
 async function remove(item: Dataset) {
   try {
     await datasets.remove(item.id)
@@ -61,6 +72,11 @@ onMounted(() => load())
           </template>
           <template #extra>
             <Button v-if="item.type === '1'" size="small" type="link" @click="sync?.open(item.id)">同步</Button>
+            <Button size="small" type="text" title="导出 Excel" aria-label="导出 Excel"
+              @click="datasets.downloadSheet(item.name, '/dataset/' + item.id + '/export')"><DownloadOutlined /></Button>
+            <Popconfirm title="重新生成此知识库的全部向量？" @confirm="rebuild(item)">
+              <Button size="small" type="text" title="重新向量化" aria-label="重新向量化"><ReloadOutlined /></Button>
+            </Popconfirm>
             <Tag>{{ item.type === '1' ? 'Web 站点' : '通用' }}</Tag></template>
           <p class="description">{{ item.desc }}</p>
           <Space wrap class="wk-muted">

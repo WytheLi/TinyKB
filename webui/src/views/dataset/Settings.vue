@@ -5,6 +5,8 @@ import { Button, Form, FormItem, Input, Popconfirm, Select, Space, Spin, Textare
 import * as api from '@/api/datasets'
 import type { ApplicationRef, Dataset } from '@/api/datasets'
 
+import EmbeddingSelect from './EmbeddingSelect.vue'
+
 const id = String(useRoute().params.id)
 const data = ref<Dataset>()
 const apps = ref<ApplicationRef[]>([])
@@ -18,10 +20,10 @@ onMounted(async () => {
 /** 保存变更后再同步，避免使用过时的站点入口和正文选择器。 */
 async function save(mode?: 'replace' | 'complete') {
   if (!data.value || busy.value) return
-  const { name, desc, meta, application_id_list } = data.value
+  const { name, desc, meta, embedding_mode_id, application_id_list } = data.value
   busy.value = true
   try {
-    await api.save(id, { name, desc, application_id_list, ...(data.value.type === '1' ? { meta } : {}) })
+    await api.save(id, { name, desc, embedding_mode_id, application_id_list, ...(data.value.type === '1' ? { meta } : {}) })
     if (mode) await api.sync(id, mode)
     message.success(mode ? '同步完成' : '数据集设置已保存')
   } catch { return } finally { busy.value = false }
@@ -35,10 +37,13 @@ async function save(mode?: 'replace' | 'complete') {
     <Spin :spinning="busy">
       <Form v-if="data" layout="vertical" :model="data" style="max-width: 680px" @finish="save()">
         <FormItem label="数据集名称" name="name" :rules="[{ required: true, whitespace: true }]">
-          <Input v-model:value="data.name" :maxlength="20" show-count />
+          <Input v-model:value="data.name" :maxlength="64" show-count />
         </FormItem>
         <FormItem label="描述" name="desc" :rules="[{ required: true, whitespace: true }]">
           <Textarea v-model:value="data.desc" :maxlength="256" :rows="3" show-count />
+        </FormItem>
+        <FormItem label="向量模型" extra="更换后将重新生成全部向量。同一应用内的知识库需使用同一向量模型。">
+          <EmbeddingSelect v-model="data.embedding_mode_id" />
         </FormItem>
         <FormItem label="关联应用">
           <Select v-model:value="data.application_id_list" mode="multiple" placeholder="选择可关联的应用"

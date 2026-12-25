@@ -1,17 +1,18 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { Button, Card, Empty, InputSearch, Modal, Pagination, Select, Space, Spin } from 'ant-design-vue'
+import { Button, Card, Empty, InputSearch, Modal, Pagination, Select, Space, Spin, message } from 'ant-design-vue'
 import { api, type Page } from '@/api/workspace'
-import { relate, type NamedResource, type Segment } from '@/api/datasets'
+import { batchRelate, relate, type NamedResource, type Segment } from '@/api/datasets'
 
 const props = defineProps<{ dataset: string }>()
-const emit = defineEmits<{ changed: [] }>()
+const emit = defineEmits<{ changed: []; batchChanged: [] }>()
 const visible = ref(false)
 const documents = ref<NamedResource[]>([])
 const rows = ref<Segment[]>([])
 const problem = ref('')
 const document = ref<string>()
-const selected = ref(new Set<string>())
+const selected = ref(new Map<string, Segment>())
+const batch = ref<string[]>([])
 const page = ref(1)
 const total = ref(0)
 const field = ref('title')
@@ -22,11 +23,12 @@ const endpoint = computed(() => '/dataset/' + props.dataset + '/document')
 let version = 0
 
 /** 先回显所有已有关系，切换文档时保留其他文档的勾选状态。 */
-async function open(id: string, linked: Segment[]) {
+async function open(id: string, linked: Segment[], ids: string[] = []) {
+  batch.value = [...ids]
   const current = ++version
   visible.value = true
   problem.value = id
-  selected.value = new Set(linked.map(item => item.id))
+  selected.value = new Map(linked.map(item => [item.id, item]))
   rows.value = []
   documents.value = []
   document.value = undefined
@@ -41,7 +43,23 @@ async function open(id: string, linked: Segment[]) {
     if (document.value) await load()
   } catch { return } finally { if (current === version) busy.value = false }
 }
-defineExpose({ open })
+/** 批量关联保留用户跨文档和跨分页选择的分段，确认时只发送一次请求。 */
+function openBatch(ids: string[]) {
+  return open('', [], ids)
+}
+defineExpose({ open, openBatch })
+
+/** 关联只会增加关系，重复选中不会覆盖已有的问题。 */
+async function confirmBatch() {
+  if (pending.value || !selected.value.size) return
+  pending.value = 'batch'
+  try {
+    await batchRelate(props.dataset, batch.value, [...selected.value.values()])
+    message.success('已关联所选分段')
+    visible.value = false
+    emit('batchChanged')
+  } catch { return } finally { pending.value = '' }
+}
 
 /** 按标题或正文分页检索当前文档可关联的分段。 */
 async function load(currentPage = 1) {
@@ -62,11 +80,16 @@ async function load(currentPage = 1) {
 async function toggle(row: Segment) {
   if (pending.value) return
   const remove = selected.value.has(row.id)
+  if (batch.value.length) {
+    if (remove) selected.value.delete(row.id)
+    else selected.value.set(row.id, row)
+    return
+  }
   pending.value = row.id
   try {
     await relate(row, problem.value, remove)
     if (remove) selected.value.delete(row.id)
-    else selected.value.add(row.id)
+    else selected.value.set(row.id, row)
     emit('changed')
   } catch { return } finally { pending.value = '' }
 }
@@ -81,7 +104,7 @@ async function toggle(row: Segment) {
       <Select v-model:value="field" :options="[{ label: '标题', value: 'title' }, { label: '内容', value: 'content' }]"
         style="width: 90px" @change="load()" />
       <InputSearch v-model:value="query" allow-clear placeholder="搜索分段" @search="load()" />
-      <span class="wk-muted">已关联 {{ selected.size }} 个分段</span>
+      <span v-if="!batch.length" class="wk-muted">已关联 {{ selected.size }} 个分段</span>
     </Space>
     <Spin :spinning="busy">
       <div class="results">
@@ -89,13 +112,19 @@ async function toggle(row: Segment) {
         <Card v-for="row in rows" :key="row.id" size="small" class="item" :title="row.title || '未命名分段'">
           <template #extra>
             <Button type="link" :loading="pending === row.id" :disabled="!!pending && pending !== row.id"
-              @click="toggle(row)">{{ selected.has(row.id) ? '取消关联' : '关联' }}</Button>
+              @click="toggle(row)">{{ batch.length
+                ? (selected.has(row.id) ? '取消选择' : '选择')
+                : (selected.has(row.id) ? '取消关联' : '关联') }}</Button>
           </template>
           {{ row.content }}
         </Card>
       </div>
       <Pagination v-if="total > 10" :current="page" :total="total" :show-size-changer="false" @change="load" />
     </Spin>
+    <Space v-if="batch.length" class="search">
+      <span>将为 {{ batch.length }} 个问题分别关联 {{ selected.size }} 个分段</span>
+      <Button type="primary" :loading="!!pending" :disabled="!selected.size" @click="confirmBatch">确认关联</Button>
+    </Space>
   </Modal>
 </template>
 

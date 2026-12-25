@@ -105,7 +105,14 @@ class Model(BaseModel):
 
         SUCCESS = 'SUCCESS', '可用'
         DOWNLOAD = 'DOWNLOAD', '下载中'
+        PAUSE_DOWNLOAD = 'PAUSE_DOWNLOAD', '已暂停'
         ERROR = 'ERROR', '下载失败'
+
+    class Permission(models.TextChoices):
+        """公开模型可供工作区使用，凭据及管理权限始终归创建人所有。"""
+
+        PRIVATE = 'PRIVATE', '私有'
+        PUBLIC = 'PUBLIC', '公开'
 
     id = models.UUIDField(primary_key=True, default=uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE)
@@ -117,6 +124,8 @@ class Model(BaseModel):
     is_active = models.BooleanField(default=True)
     status = models.CharField(max_length=20, choices=Status.choices, default=Status.SUCCESS)
     meta = models.JSONField(default=dict, blank=True)
+    permission_type = models.CharField(max_length=20, choices=Permission.choices, default=Permission.PRIVATE)
+    model_params_form = models.JSONField(default=list, blank=True)
 
     class Meta:
         """模型名称在单个账户内唯一。"""

@@ -49,9 +49,9 @@ def download_model(model_id, revision):
     if model is None:
         return
     try:
-        if not model_catalog.can_invoke(model.provider, model.model_name):
+        if not model_catalog.can_invoke(model.provider, model.model_name, model.model_type):
             raise ValueError('供应商或模型已停用')
-        if downloads.needs_download(model.model_name, providers.decrypt(model.credential)):
+        if downloads.needs_download(model.model_name, providers.decrypt(model.credential), model.model_type):
             downloads.pull(model, current)
         current.update(status=Model.Status.SUCCESS, meta={}, updated_at=timezone.now())
     except Exception as exc:

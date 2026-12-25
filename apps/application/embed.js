@@ -10,6 +10,8 @@
     const frame = document.createElement('iframe')
     frame.title = 'TinyKB 对话'
     frame.referrerPolicy = 'no-referrer'
+    // 允许访客在对话内主动请求录音，麦克风仍由浏览器单独征求授权。
+    frame.allow = 'microphone'
     frame.style.cssText = 'position:fixed;z-index:2147483646;right:16px;bottom:80px;width:min(420px,94vw);height:min(640px,78vh);border:0;border-radius:14px;box-shadow:0 8px 40px #192b5733;background:white'
     frame.hidden = true
     const expand = document.createElement('button')
@@ -34,7 +36,7 @@
     button.style.cssText = 'position:fixed;z-index:2147483647;right:20px;bottom:20px;border:0;border-radius:24px;padding:12px 20px;color:white;background:#235ce0;cursor:pointer'
     button.onclick = () => {
       hint.remove()
-      if (!frame.src) frame.src = source.origin + '/chat/' + encodeURIComponent(token)
+      if (!frame.src) frame.src = source.origin + '/chat/' + encodeURIComponent(token) + '?mode=embed'
       frame.hidden = !frame.hidden
       expand.hidden = frame.hidden
       button.textContent = frame.hidden ? '在线咨询' : '关闭对话'

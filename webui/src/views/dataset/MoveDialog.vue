@@ -61,7 +61,7 @@ async function submit() {
 <template>
   <Modal v-model:open="visible" :title="document ? '迁移分段' : '迁移文档'" ok-text="确认迁移" cancel-text="取消"
     :confirm-loading="saving" :ok-button-props="{ disabled: !target || (!!document && !documentId) }" @ok="submit">
-    <p>已选 {{ selected.length }} 项，迁移后相关问题可在目标知识库中使用。</p>
+    <p>已选 {{ selected.length }} 项，迁移后相关问题可在目标知识库中使用。若目标向量模型不同，迁移时将重新生成向量。</p>
     <Form layout="vertical">
       <FormItem label="目标知识库" required>
         <Select v-model:value="target" :options="options(datasets)" show-search option-filter-prop="label"

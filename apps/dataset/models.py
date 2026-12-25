@@ -14,6 +14,8 @@ class Status(models.TextChoices):
     EMBEDDING = '0', '导入中'
     SUCCESS = '1', '已完成'
     ERROR = '2', '导入失败'
+    QUEUED = '3', '排队中'
+    GENERATING = '4', '生成问题中'
 
 
 class Type(models.TextChoices):
@@ -35,6 +37,10 @@ class Dataset(BaseModel):
 
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='datasets')
+    # 历史知识库继续使用内置向量化方案，配置供应商后由外键保护模型不被误删。
+    embedding_mode = models.ForeignKey(
+        'setting.Model', on_delete=models.PROTECT, null=True, blank=True, related_name='embedding_datasets'
+    )
     name = models.CharField(max_length=150)
     desc = models.CharField(max_length=256, blank=True, default='')
     type = models.CharField(max_length=1, choices=Type.choices, default=Type.BASE)
@@ -58,7 +64,7 @@ class Document(BaseModel):
     )
     directly_return_similarity = models.FloatField(default=0.9)
     char_length = models.PositiveIntegerField(default=0)
-    status = models.CharField(max_length=1, choices=Status.choices, default=Status.EMBEDDING)
+    status = models.CharField(max_length=1, choices=Status.choices, default=Status.QUEUED)
     is_active = models.BooleanField(default=True)
     type = models.CharField(max_length=1, choices=Type.choices, default=Type.BASE)
     meta = models.JSONField(default=dict, blank=True)
@@ -90,7 +96,9 @@ class Paragraph(Source):
 
     document = models.ForeignKey(Document, on_delete=models.CASCADE, related_name='%(class)ss')
     problems = models.ManyToManyField('Problem', through='ProblemParagraphMapping', related_name='paragraphs')
-    content = models.CharField(max_length=4096)
+    # 批量导入的多行可能有相同创建时间，保留原始顺序便于预览和再次导出。
+    position = models.PositiveIntegerField(default=0)
+    content = models.CharField(max_length=102400)
     title = models.CharField(max_length=256, default='', blank=True)
     status = models.CharField(max_length=1, choices=Status.choices, default=Status.EMBEDDING)
     is_active = models.BooleanField(default=True)
@@ -99,7 +107,7 @@ class Paragraph(Source):
         """按导入顺序展示文档分段。"""
 
         db_table = 'paragraph'
-        ordering = ('created_at', 'id')
+        ordering = ('created_at', 'position', 'id')
 
 
 class Problem(Source):
@@ -141,3 +149,20 @@ class Image(BaseModel):
         """图片与文档正文分别存储。"""
 
         db_table = 'dataset_image'
+
+
+class File(BaseModel):
+    """存储工作流上传的附件及语音，使用跨数据库兼容的二进制列。"""
+
+    id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    file_name = models.CharField(max_length=256)
+    content = models.BinaryField()
+
+    class Meta:
+        """与知识库文档和插图使用独立的数据表。"""
+
+        db_table = 'dataset_file'
+
+    def get_byte(self):
+        """统一 PostgreSQL 的 memoryview 和 SQLite 的 bytes 返回值。"""
+        return bytes(self.content)

@@ -4,7 +4,9 @@ from functools import partial
 
 from django.db import IntegrityError
 from django.db import transaction
+from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from drf_spectacular.utils import extend_schema
 from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
@@ -17,7 +19,9 @@ from core.swagger_schema import ErrorResponse
 
 from . import providers
 from . import team
+from .access import visible
 from .models import Model
+from .parameters import ParameterField
 from .serializers import CatalogInput
 from .serializers import CatalogQuery
 from .serializers import DetailsResponse
@@ -119,7 +123,7 @@ class Catalog(WorkspaceView):
     def get(self, request, method):
         """动态表单的依赖选项由客户端按步骤请求。"""
         params = validated(CatalogQuery, request.query_params, context={'method': method, 'user': request.user})
-        return StandardResponse(data=providers.catalog(params['provider'], method))
+        return StandardResponse(data=providers.catalog(params['provider'], method, params.get('model_type')))
 
 
 class ProviderAction(WorkspaceView):
@@ -129,8 +133,8 @@ class ProviderAction(WorkspaceView):
     def post(self, request, provider, method):
         """只执行支持的元数据查询。"""
         path = validated(ProviderActionPath, {'provider': provider, 'method': method})
-        validated(CatalogInput, request.data, context={**path, 'user': request.user})
-        return StandardResponse(data=providers.catalog(**path))
+        params = validated(CatalogInput, request.data, context={**path, 'user': request.user})
+        return StandardResponse(data=providers.catalog(**path, model_type=params.get('model_type')))
 
 
 def save_model(request, instance=None):
@@ -162,11 +166,11 @@ class Models(WorkspaceView):
     def get(self, request):
         """支持模糊名称和精确供应商、类型、基础模型筛选。"""
         params = validated(ModelQuery, request.query_params, context={'user': request.user})
-        rows = Model.objects.filter(user=request.user).order_by('-created_at', 'id')
+        rows = visible(Model.objects.select_related('user'), request.user, 'MODEL').order_by('-created_at', 'id')
         for field, value in params.items():
             if value:
                 rows = rows.filter(**{'name__icontains' if field == 'name' else field: value})
-        return StandardResponse(data=ModelSerializer(rows, many=True).data)
+        return StandardResponse(data=ModelSerializer(rows, many=True, context={'viewer': request.user}).data)
 
     @extend_schema(tags=['模型'], summary='新增模型', request=ModelSerializer, responses=DETAIL)
     def post(self, request):
@@ -212,8 +216,55 @@ class ModelDetail(WorkspaceView):
     @transaction.atomic
     def delete(self, request, model_id):
         """仅允许删除本人未被应用引用的模型，避免解除现有应用的对话配置。"""
+        from apps.application.models import Application
+
         model = get_object_or_404(Model.objects.select_for_update(), pk=model_id, user=request.user)
-        if model.application_set.exists():
-            raise ValidationError('该模型已关联应用，请先在应用中更换模型')
+        # 一次查询覆盖应用的三种模型引用，另查知识库绑定，防止误清空外键。
+        related = Application.objects.filter(Q(model=model) | Q(stt_model=model) | Q(tts_model=model))
+        if related.exists() or model.embedding_datasets.exists():
+            raise ValidationError('模型已关联知识库或应用，请先解除关联')
         model.delete()
+        return StandardResponse(data=True)
+
+
+class PauseDownload(WorkspaceView):
+    """暂停后旧任务失去更新权限，下一次保存重新派发任务。"""
+
+    @extend_schema(tags=['模型'], summary='暂停模型下载', request=None, responses=ACTION_RESPONSES)
+    @transaction.atomic
+    def put(self, request, model_id):
+        """只有所有者可暂停下载中的模型。"""
+        model = get_object_or_404(Model.objects.select_for_update(), pk=model_id, user=request.user)
+        if model.status != Model.Status.DOWNLOAD:
+            raise ValidationError('模型当前未在下载')
+        model.status = Model.Status.PAUSE_DOWNLOAD
+        model.updated_by = request.user
+        model.save(update_fields=['status', 'updated_by', 'updated_at'])
+        return StandardResponse(data=True)
+
+
+class ModelParamsForm(WorkspaceView):
+    """公开模型的使用者能读取参数约束，仅所有者能更改。"""
+
+    @extend_schema(tags=['模型'], summary='模型参数表单', responses=LIST)
+    def get(self, request, model_id):
+        """按需返回默认值或已保存的参数定义。"""
+        model = get_object_or_404(visible(Model.objects.defer('credential'), request.user, 'MODEL'), pk=model_id)
+        return StandardResponse(data=providers.model_params_form(model))
+
+    @extend_schema(
+        tags=['模型'], summary='保存模型参数表单', request=ParameterField(many=True), responses=ACTION_RESPONSES
+    )
+    @transaction.atomic
+    def put(self, request, model_id):
+        """空列表恢复默认表单，禁止同名参数重复定义。"""
+        model = get_object_or_404(Model.objects.select_for_update(), pk=model_id, user=request.user)
+        if model.status == Model.Status.DOWNLOAD:
+            raise ValidationError('下载中不能修改模型参数')
+        fields = validated(ParameterField, request.data, many=True, context={'model': model}, max_length=30)
+        if len(fields) != len({entry['field'] for entry in fields}):
+            raise ValidationError('参数名称不能重复')
+        Model.objects.filter(pk=model.pk).update(
+            model_params_form=fields, updated_by=request.user, updated_at=timezone.now()
+        )
         return StandardResponse(data=True)

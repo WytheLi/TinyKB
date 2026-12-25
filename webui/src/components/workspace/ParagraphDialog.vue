@@ -62,7 +62,7 @@ async function associate(item: Problem) {
 
 /** 将校验通过的图片链接以 Markdown 语法追加到当前分段。 */
 async function uploadImage(file: File) {
-  if (form.content.length > 4042) {
+  if (form.content.length > 102346) {
     message.warning('分段剩余空间不足，请精简正文')
     return false
   }
@@ -202,7 +202,7 @@ async function save() {
             <Input v-model:value="form.title" placeholder="请输入分段标题" :maxlength="256" />
           </FormItem>
           <FormItem label="分段内容" name="content" :rules="[{ required: true, whitespace: true, message: '请输入分段内容' }]">
-            <Textarea v-model:value="form.content" :rows="9" placeholder="请输入分段内容" :maxlength="4096" show-count />
+            <Textarea v-model:value="form.content" :rows="9" placeholder="请输入分段内容" :maxlength="102400" show-count />
           </FormItem>
           <Space class="actions">
             <Upload :show-upload-list="false" :before-upload="uploadImage" accept="image/png,image/jpeg,image/gif,image/webp">

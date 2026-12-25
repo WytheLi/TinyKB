@@ -1,5 +1,5 @@
 import { createRouter, createWebHistory } from 'vue-router'
-import { AppstoreOutlined, DatabaseOutlined, HomeOutlined, SettingOutlined } from '@ant-design/icons-vue'
+import { AppstoreOutlined, CodeOutlined, DatabaseOutlined, HomeOutlined, SettingOutlined } from '@ant-design/icons-vue'
 import { reportAccountError } from '@/accountError'
 import { useUserStore } from '@/stores/user'
 
@@ -8,6 +8,7 @@ export const sections = [
   { name: 'first', title: '首页', icon: HomeOutlined },
   { name: 'app', title: '应用', icon: AppstoreOutlined },
   { name: 'dataset', title: '数据集', icon: DatabaseOutlined },
+  { name: 'functionLib', title: '函数库', icon: CodeOutlined },
   { name: 'setting', title: '数据设置', icon: SettingOutlined }
 ]
 
@@ -16,12 +17,18 @@ const account = () => import('@/views/Account.vue')
 const router = createRouter({
   history: createWebHistory('/'),
   routes: [
+    { path: '/application/:id/workflow', name: 'Workflow', meta: { requiresAuth: true, title: '工作流编排' }, component: () => import('@/views/application/Workflow.vue') },
+    { path: '/application/:id/:type(SIMPLE|WORK_FLOW)/:tab(overview|setting|hit-test|log)', redirect: to => ({
+      path: '/application/' + to.params.id + '/' + (to.params.type === 'WORK_FLOW' && to.params.tab === 'setting' ? 'workflow' : to.params.tab),
+      query: { ...to.query, type: to.params.type }
+    }) },
     {
       path: '/',
       name: 'home',
       meta: { requiresAuth: true, title: '首页' },
       component: () => import('@/views/Home.vue'),
       children: [
+        { path: 'function-lib', alias: ['/function_lib','/function'], name: 'functionLib', meta: { title: '函数库' }, component: () => import('@/views/Functions.vue') },
         { path: 'first', name: 'first', meta: { title: '首页' }, component: () => import('@/views/Section.vue') },
         { path: 'app', name: 'app', meta: { title: '应用' }, component: () => import('@/views/application/Catalog.vue') },
         { path: 'application', name: 'application', meta: { title: '应用', menu: 'app' }, component: () => import('@/views/application/Catalog.vue') },

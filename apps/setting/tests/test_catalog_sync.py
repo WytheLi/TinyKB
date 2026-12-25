@@ -11,6 +11,7 @@ from celery.beat import Service
 from celery.signals import beat_init
 from django.conf import settings
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db import connection
 from django.test import override_settings
 from django.test.utils import CaptureQueriesContext
@@ -21,7 +22,6 @@ from apps.setting.models import ModelProvider
 from apps.setting.models import ProviderModel
 from apps.setting.tasks import refresh_provider_models
 from core.locks import redis_lock
-from scripts.init_model_providers import initialize_providers
 from tinykb import celery_app
 
 from .test_settings import SettingsCase
@@ -50,7 +50,7 @@ class CatalogSyncTests(SettingsCase):
     def setUp(self):
         """按目录键清理缓存，避免干扰同库中的其他登录及业务测试。"""
         super().setUp()
-        initialize_providers()
+        call_command('init_model_providers', verbosity=0)
         self.keys = [model_catalog.catalog_key(key) for key in providers.ADAPTER_FIELDS]
         cache.delete_many(self.keys)
         self.addCleanup(cache.delete_many, self.keys)
@@ -208,10 +208,10 @@ class CatalogSyncTests(SettingsCase):
         """规划中的服务没有调用适配器，停用现有服务会同时关闭列表、保存和同步。"""
         ModelProvider.objects.filter(pk=providers.AZURE).update(name='我的 Azure')
         ModelProvider.objects.exclude(pk=providers.AZURE).update(is_active=False)
-        ModelProvider.objects.filter(pk='model_vllm_provider').update(is_active=True)
+        ModelProvider.objects.filter(pk='model_anthropic_provider').update(is_active=True)
         listed = self.client.get('/api/provider').json()['data']
         self.assertEqual(listed, [{'provider': providers.AZURE, 'name': '我的 Azure', 'icon': ''}])
-        for code in (providers.WENXIN, 'model_vllm_provider'):
+        for code in (providers.WENXIN, 'model_anthropic_provider'):
             query = {**self.query, 'provider': code}
             self.assertEqual(self.client.get('/api/provider/model_list', query).status_code, 400)
             payload = {**query, 'name': '拒绝创建', 'model_name': 'ernie-5.1', 'credential': {'api_key': 'test'}}

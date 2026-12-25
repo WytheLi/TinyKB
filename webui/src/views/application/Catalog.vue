@@ -2,11 +2,58 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { AppstoreOutlined, DeleteOutlined, PlayCircleOutlined, PlusOutlined, SettingOutlined } from '@ant-design/icons-vue'
-import { Button, Empty, InputSearch, Popconfirm, Spin, Tooltip, message } from 'ant-design-vue'
+import { Button, Empty, Input, InputSearch, Modal, Popconfirm, RadioButton, RadioGroup, Spin, Tag, Textarea, Tooltip, message } from 'ant-design-vue'
+import { useUserStore } from '@/stores/user'
+import { loadGraph, serialize } from './workflow'
 import { api, mergePage, type Page } from '@/api/workspace'
 import { chatURL, useJob, type Application, type LinkInfo } from '@/api/application'
 
 const router = useRouter()
+const session = useUserStore()
+const creating = ref(false)
+const original = ref<Application>()
+const name = ref('')
+const desc = ref('')
+const kind = ref<'SIMPLE' | 'WORK_FLOW'>('SIMPLE')
+
+/** 复制时加载完整配置，公开令牌、发布历史和日志不随新应用复制。 */
+function openCreation(app?: Application) {
+  void run(async () => {
+    original.value = app ? await api<Application>('/application/' + app.id) : undefined
+    name.value = app ? (app.name + ' 副本').slice(0, 64) : ''
+    desc.value = app?.desc || ''
+    kind.value = app?.type || 'SIMPLE'
+    creating.value = true
+  })
+}
+
+/** 只提交应用配置，不复制所有者、访问设置或版本编号。 */
+function create() {
+  if (!name.value.trim()) return
+  void run(async () => {
+    const source = original.value
+    const payload: Partial<Application> = { type: kind.value, name: name.value.trim(), desc: desc.value.trim() }
+    if (source) {
+      const { model_id, dialogue_number, model_setting, model_params_setting, dataset_setting, dataset_id_list, example,
+        problem_optimization, problem_optimization_prompt, prologue, tts_model_id, stt_model_id, tts_type,
+        tts_model_enable, stt_model_enable, tts_model_params_setting } = source
+      Object.assign(payload, { model_id, dialogue_number, model_setting, model_params_setting, dataset_setting, dataset_id_list,
+        example, problem_optimization, problem_optimization_prompt, prologue, tts_model_id: tts_model_id ?? source.tts_model,
+        stt_model_id: stt_model_id ?? source.stt_model, tts_type, tts_model_enable, stt_model_enable, tts_model_params_setting })
+    }
+    if (kind.value === 'WORK_FLOW') {
+      const graph = loadGraph(source || payload)
+      const config = graph.nodes.find(node => node.id === 'base-node')!.data!.props.node_data
+      config.name = payload.name
+      config.desc = payload.desc
+      payload.work_flow = serialize(graph)
+    }
+    const app = await api<Application>('/application', 'POST', payload)
+    creating.value = false
+    message.success(source ? '复制成功' : '创建成功')
+    await router.push('/application/' + app.id + (kind.value === 'WORK_FLOW' ? '/workflow' : '/setting'))
+  })
+}
 const keyword = ref('')
 const rows = ref<Application[]>([])
 const total = ref(0)
@@ -61,7 +108,7 @@ onBeforeUnmount(() => observer?.disconnect())
     <h1>应用</h1>
     <div class="wk-toolbar">
       <InputSearch v-model:value="keyword" :disabled="busy" allow-clear placeholder="按名称搜索" style="width: 220px" @search="load(true)" />
-      <Button type="primary" @click="router.push('/application/create')"><PlusOutlined /> 创建应用</Button>
+      <Button type="primary" :disabled="busy" @click="openCreation()"><PlusOutlined /> 创建应用</Button>
     </div>
   </div>
   <Spin :spinning="busy">
@@ -74,10 +121,13 @@ onBeforeUnmount(() => observer?.disconnect())
             <AppstoreOutlined v-else class="badge" /> {{ app.name }}
           </div>
           <p class="wk-muted">{{ app.desc || '暂无描述' }}</p>
+          <div><Tag :color="app.type === 'WORK_FLOW' ? 'orange' : 'blue'">{{ app.type === 'WORK_FLOW' ? '高级编排' : '简单配置' }}</Tag>
+            <Tag v-if="app.type === 'WORK_FLOW' && app.is_publish === false">未发布</Tag></div>
         </RouterLink>
         <div class="wk-toolbar">
           <Button type="text" @click="demo(app.id)"><PlayCircleOutlined /> 演示</Button>
-          <Button type="text" @click="router.push('/application/' + app.id + '/setting')"><SettingOutlined /> 设置</Button>
+          <Button type="text" @click="router.push('/application/' + app.id + (app.type === 'WORK_FLOW' ? '/workflow' : '/setting'))"><SettingOutlined /> 设置</Button>
+          <Button v-if="app.user_id != null && String(session.user?.id) === String(app.user_id)" type="text" @click="openCreation(app)">复制</Button>
           <Popconfirm :title="'确认删除应用“' + app.name + '”吗？删除后将停止服务。'" @confirm="remove(app.id)">
             <Tooltip title="删除"><Button danger type="text" aria-label="删除应用"><DeleteOutlined /></Button></Tooltip>
           </Popconfirm>
@@ -88,6 +138,18 @@ onBeforeUnmount(() => observer?.disconnect())
       <Button v-if="rows.length < total" type="link" @click="load()">加载更多</Button>
     </div>
   </Spin>
+  <Modal v-model:open="creating" :title="original ? '复制应用' : '创建应用'" :confirm-loading="busy" @ok="create"
+    :ok-button-props="{ disabled: !name.trim() }">
+    <div class="wk-stack">
+      <Input v-model:value="name" placeholder="请输入应用名称" :maxlength="64" show-count />
+      <Textarea v-model:value="desc" placeholder="介绍应用的用途和适用场景" :maxlength="512" :rows="3" />
+      <RadioGroup v-model:value="kind" :disabled="!!original" button-style="solid">
+        <RadioButton value="SIMPLE">简单配置</RadioButton>
+        <RadioButton value="WORK_FLOW">高级编排</RadioButton>
+      </RadioGroup>
+      <small class="wk-muted">{{ kind === 'WORK_FLOW' ? '通过工作流组合模型、知识库、函数和判断分支。' : '通过提示词和知识库配置问答助手。' }}</small>
+    </div>
+  </Modal>
 </template>
 
 <style scoped>

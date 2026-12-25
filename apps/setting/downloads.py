@@ -5,7 +5,6 @@ import re
 from http.client import HTTPException
 from time import monotonic
 
-from django.conf import settings
 from rest_framework.exceptions import ValidationError
 
 from core.exceptions import AppApiException
@@ -16,7 +15,7 @@ from . import model_catalog
 from . import providers
 
 
-def needs_download(name, credentials):
+def needs_download(name, credentials, model_type='LLM'):
     """只触发管理员显式列出的模型下载，禁止任意远程仓库和大文件占用服务磁盘。"""
     try:
         installed = catalog_sync.installed_models(credentials.get('api_key'))
@@ -24,7 +23,7 @@ def needs_download(name, credentials):
         raise AppApiException(502, '获取本地模型列表失败，请检查 Ollama 配置', 502) from None
     if name in installed or name + ':latest' in installed:
         return False
-    permitted = settings.MODEL_CATALOG_MODELS.get(endpoints.OLLAMA, [])
+    permitted = catalog_sync.configured_models(endpoints.OLLAMA).get(model_type, [])
     if not isinstance(permitted, list) or name not in permitted:
         raise ValidationError('本机未安装该模型，请联系管理员更新可下载的模型清单')
     return True

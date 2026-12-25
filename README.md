@@ -22,7 +22,7 @@ fi
 
 ```bash
 uv run python manage.py migrate --settings=settings.development
-uv run python scripts/init_model_providers.py --settings=settings.development
+uv run python manage.py init_model_providers --settings=settings.development
 # 首次使用且尚无管理员时创建管理员账户
 uv run python manage.py createsuperuser --settings=settings.development
 uv run python manage.py runserver 127.0.0.1:8000 --settings=settings.development --noreload

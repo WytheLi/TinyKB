@@ -5,6 +5,7 @@ from io import BytesIO
 from unittest.mock import patch
 
 from django.conf import settings
+from django.core.management import call_command
 from rest_framework.test import APITestCase
 
 from apps.application.chat import NO_ANSWER
@@ -19,7 +20,6 @@ from apps.setting.models import Model
 from apps.setting.models import ModelProvider
 from apps.users.tests.fixtures import make_existing_user
 from core.authentication import issue_token
-from scripts.init_model_providers import initialize_providers
 
 ROOT = '/api/application'
 
@@ -35,7 +35,7 @@ class ConversationTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
         """模型和知识库均为测试用户所有，模型请求在测试中替换为本地迭代器。"""
-        initialize_providers()
+        call_command('init_model_providers', verbosity=0)
         cls.owner = make_existing_user('chatowner', 'chatowner@example.com', 'test-password')
         cls.model = Model.objects.create(
             user=cls.owner, name='问答模型', model_name='gpt-4-0613', provider=providers.AZURE, credential=''
@@ -73,9 +73,9 @@ class ConversationTests(APITestCase):
             ('get', self.url, {'abstract': '文' * 257}),
             ('get', self.url + '/1/20', {'history_day': 0}),
             ('post', f'{ROOT}/chat_message/{chat.pk}', {'message': '  '}),
-            ('post', f'{ROOT}/chat_message/{chat.pk}', {'message': '问' * 1025}),
+            ('post', f'{ROOT}/chat_message/{chat.pk}', {'message': '问' * 102401}),
             ('put', base + '/vote', {'vote_status': '2'}),
-            ('put', mark, {'content': '文' * 4097}),
+            ('put', mark, {'content': '文' * 102401}),
             ('put', mark, {'title': '题' * 257, 'content': '修订'}),
         ]:
             with self.subTest(method=method, url=url, fields=list(payload)):

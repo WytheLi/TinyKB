@@ -13,7 +13,9 @@ def visible(queryset, user, kind, permission='USE'):
     if permission not in ('USE', 'MANAGE') or not user.is_authenticated or not user.is_active:
         return queryset.none()
     if kind == 'MODEL':
-        return queryset.filter(user=user)
+        if permission == 'MANAGE':
+            return queryset.filter(user=user)
+        return queryset.filter(Q(user=user) | Q(permission_type='PUBLIC', user__is_active=True))
     if kind not in TeamMemberPermission.Target.values:
         return queryset.none()
     grants = TeamMemberPermission.objects.filter(

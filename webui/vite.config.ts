@@ -6,6 +6,16 @@ import { defineConfig } from 'vite'
 export default defineConfig(({ command }) => ({
   base: command === 'build' ? '/static/webui/' : '/',
   plugins: [vue()],
+  build: {
+    rollupOptions: {
+      output: {
+        // 图表按需加载，底层绘图引擎独立缓存，避免修改回答组件导致绘图代码重复下载。
+        manualChunks(id) {
+          if (id.includes('/node_modules/zrender/')) return 'chart-renderer'
+        }
+      }
+    }
+  },
   resolve: {
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) }
   },

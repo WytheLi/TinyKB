@@ -3,10 +3,11 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Badge, Button, Form, FormItem, Input, InputNumber, InputSearch, Modal, Select, Space, Switch, Table, Textarea, Tooltip, message } from 'ant-design-vue'
 import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue'
-import { DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons-vue'
+import { FileExcelOutlined, QuestionCircleOutlined, DeleteOutlined, DownloadOutlined, EditOutlined, PlusOutlined, ReloadOutlined, SettingOutlined, SwapOutlined, UploadOutlined } from '@ant-design/icons-vue'
 import { api, type Page } from '@/api/workspace'
 
-import { downloadText, getDataset, type Segment } from '@/api/datasets'
+import { downloadSheet, rebuild, downloadText, getDataset, type Segment } from '@/api/datasets'
+import GenerateDialog from './GenerateDialog.vue'
 import MoveDialog from './MoveDialog.vue'
 import SyncDialog from './SyncDialog.vue'
 
@@ -19,7 +20,7 @@ interface DocumentRow {
   name: string
   char_length: number
   paragraph_count: number
-  status: '0' | '1' | '2'
+  status: '0' | '1' | '2' | '3' | '4'
   is_active: boolean
   create_time: string
   update_time: string
@@ -38,6 +39,7 @@ const editing = ref('')
 const name = ref('')
 const pagination = reactive({ current: 1, pageSize: 10, total: 0, showSizeChanger: true })
 const selected = ref<string[]>([])
+const generation = ref<InstanceType<typeof GenerateDialog>>()
 const move = ref<InstanceType<typeof MoveDialog>>()
 const site = ref(false)
 const sync = ref<InstanceType<typeof SyncDialog>>()
@@ -46,6 +48,12 @@ const showSettings = ref(false)
 const configuring = ref<DocumentRow>()
 const webForm = reactive({ urls: '', selector: '' })
 const hitFilter = ref<string>()
+const statusFilter = ref<string>()
+const activeFilter = ref<string>()
+const statuses = [
+  { value: '0', label: '向量化中' }, { value: '1', label: '成功' }, { value: '2', label: '失败' },
+  { value: '3', label: '排队中' }, { value: '4', label: '生成问题中' }
+]
 const settings = reactive({
   method: 'optimization', threshold: 0.9, source: '', selector: ''
 })
@@ -86,6 +94,17 @@ async function bulk(method: 'PUT' | 'DELETE') {
   } else {
     try { await execute() } catch { return }
   }
+}
+
+/** 只重建文档向量，手工修改的正文和 Web 来源保持不变。 */
+async function reindex(ids: string[]) {
+  if (saving.value) return
+  saving.value = true
+  try {
+    await rebuild(datasetId.value, ids)
+    await refresh()
+    message.success('文档向量已更新')
+  } catch { return } finally { saving.value = false }
 }
 
 /** 编辑单篇文档时同步显示网页来源及自定义选择器。 */
@@ -159,7 +178,7 @@ const columns: TableColumnsType<DocumentRow> = [
   { title: '命中处理方式', key: 'handling', width: 155 },
   { title: '创建时间', dataIndex: 'create_time', key: 'time', width: 175 },
   { title: '更新时间', dataIndex: 'update_time', key: 'timeUpdated', width: 175 },
-  { title: '操作', key: 'actions', width: 175, fixed: 'right' }
+  { title: '操作', key: 'actions', width: 210, fixed: 'right' }
 ]
 let revision = 0
 let timer: number | undefined
@@ -170,7 +189,10 @@ async function load(silent = false) {
   if (!silent) busy.value = true
   try {
     const result = await api<Page<DocumentRow>>(
-      `${endpoint.value}/${pagination.current}/${pagination.pageSize}`, 'GET', undefined, { name: applied.value || undefined, hit_handling_method: hitFilter.value }
+      `${endpoint.value}/${pagination.current}/${pagination.pageSize}`, 'GET', undefined, {
+        name: applied.value || undefined, hit_handling_method: hitFilter.value,
+        status: statusFilter.value, is_active: activeFilter.value
+      }
     )
     if (current !== revision) return
     rows.value = result.records
@@ -224,7 +246,7 @@ async function saveName() {
 
 /** 按服务端处理结果重新读取状态，失败时保留原有开关位置。 */
 function confirmRefresh(row: DocumentRow) {
-  if (row.type !== '1') return update(row, true)
+  if (row.type !== '1') return reindex([row.id])
   if (!row.meta?.source_url) {
     message.info('请先设置文档地址')
     return configure(row)
@@ -241,7 +263,7 @@ async function update(row: DocumentRow, retry = false) {
   saving.value = true
   try {
     const url = endpoint.value + '/' + row.id
-    if (retry) await api(url + '/refresh', 'PUT', undefined, { async: 'true' })
+    if (retry) await api(url + '/sync', 'PUT', undefined, { async: 'true' })
     else await api(url, 'PUT', { is_active: !row.is_active })
     message.success(retry ? '已提交刷新' : row.is_active ? '禁用成功' : '启用成功')
     await load(true)
@@ -274,6 +296,8 @@ watch(datasetId, async id => {
   query.value = ''
   site.value = false
   hitFilter.value = undefined
+  statusFilter.value = undefined
+  activeFilter.value = undefined
   search()
   try {
     const dataset = await getDataset(id)
@@ -282,9 +306,9 @@ watch(datasetId, async id => {
 }, { immediate: true })
 
 onMounted(() => {
-  // 只在本页包含导入中或失败文档时轮询，离开页面立即停止。
+  // 仅在本页包含未完成任务时轮询，离开页面立即停止。
   timer = window.setInterval(() => {
-    if (!busy.value && !saving.value && rows.value.some(row => row.status !== '1')) void load(true)
+    if (!busy.value && !saving.value && rows.value.some(row => ['0', '3', '4'].includes(row.status))) void load(true)
   }, 6000)
 })
 onBeforeUnmount(() => window.clearInterval(timer))
@@ -299,6 +323,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </Button>
       <Button @click="showWeb = true">导入网页</Button>
       <Button v-if="site" @click="sync?.open(datasetId)">同步知识库</Button>
+      <Select v-model:value="statusFilter" placeholder="文件状态" style="width: 136px" :options="statuses" allow-clear @change="search" />
+      <Select v-model:value="activeFilter" placeholder="启用状态" style="width: 120px"
+        :options="[{ label: '启用', value: 'true' }, { label: '禁用', value: 'false' }]" allow-clear @change="search" />
       <Select v-model:value="hitFilter" placeholder="命中处理方式" style="width: 146px" :options="methods" allow-clear @change="search" />
       <InputSearch v-model:value="query" placeholder="按文档名称搜索" allow-clear class="filter"
         @search="search" @blur="query.trim() !== applied && search()" />
@@ -307,6 +334,8 @@ onBeforeUnmount(() => window.clearInterval(timer))
       <span>已选 {{ selected.length }} 篇文档</span>
       <Button type="link" @click="selected = []">取消选择</Button>
       <Button :disabled="saving" @click="bulk('PUT')">同步文档</Button>
+      <Button :disabled="saving" @click="reindex(selected)">重新向量化</Button>
+      <Button :disabled="saving" @click="generation?.open(selected)">生成关联问题</Button>
       <Button :disabled="saving" @click="move?.open(selected)">迁移</Button>
       <Button :disabled="saving" @click="configure()">设置命中方式</Button>
       <Button danger :disabled="saving" @click="bulk('DELETE')">批量删除</Button>
@@ -332,7 +361,9 @@ onBeforeUnmount(() => window.clearInterval(timer))
         <template v-else-if="column.key === 'status'">
           <Badge v-if="record.status === '1'" status="success" text="成功" />
           <Badge v-else-if="record.status === '2'" status="error" text="失败" />
-          <Badge v-else status="processing" text="导入中" />
+          <Badge v-else-if="record.status === '3'" status="default" text="排队中" />
+          <Badge v-else-if="record.status === '4'" status="processing" text="生成问题中" />
+          <Badge v-else status="processing" text="向量化中" />
         </template>
         <span v-else-if="column.key === 'active'" @click.stop>
           <Switch :checked="record.is_active" :disabled="saving" size="small" aria-label="启用文档" @change="update(record as DocumentRow)" />
@@ -349,6 +380,12 @@ onBeforeUnmount(() => window.clearInterval(timer))
           </Tooltip>
           <Tooltip title="迁移">
             <Button type="text" size="small" aria-label="迁移文档" @click="move?.open([record.id])"><SwapOutlined /></Button>
+          </Tooltip>
+          <Tooltip title="生成关联问题">
+            <Button type="text" size="small" aria-label="生成文档问题" @click="generation?.open([record.id])"><QuestionCircleOutlined /></Button>
+          </Tooltip>
+          <Tooltip title="导出 Excel">
+            <Button type="text" size="small" aria-label="导出 Excel" @click="downloadSheet(record.name, endpoint + '/' + record.id + '/export')"><FileExcelOutlined /></Button>
           </Tooltip>
           <Tooltip title="导出 Markdown">
             <Button type="text" size="small" aria-label="导出文档" @click="exportDocument(record as DocumentRow)"><DownloadOutlined /></Button>
@@ -372,6 +409,7 @@ onBeforeUnmount(() => window.clearInterval(timer))
       </template>
     </Table>
     <SyncDialog ref="sync" @synced="refresh" />
+    <GenerateDialog ref="generation" :dataset="datasetId" @changed="refresh" />
     <MoveDialog ref="move" :dataset="datasetId" @moved="refresh" />
     <Modal v-model:open="showWeb" title="导入网页" ok-text="导入" cancel-text="取消" :confirm-loading="saving"
       :ok-button-props="{ disabled: !webForm.urls.trim() }" @ok="importWeb">

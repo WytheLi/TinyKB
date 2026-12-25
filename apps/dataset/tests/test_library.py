@@ -210,7 +210,8 @@ class LibraryTests(APITestCase):
         )
         stream = DecodedStreamObject()
         stream.set_data(b'BT /F1 12 Tf 36 100 Td (TinyKB) Tj ET')
-        page[NameObject('/Contents')] = stream
+        # PDF 内容流必须作为间接对象写入，确保两种解析器都能读取合法的页面结构。
+        page.replace_contents(stream)
         buf = BytesIO()
         writer.write(buf)
         data = {'file': SimpleUploadedFile('guide.pdf', buf.getvalue())}

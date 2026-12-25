@@ -8,6 +8,7 @@ from http.client import HTTPSConnection
 from urllib.parse import urlencode
 
 from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
 from . import endpoints
@@ -132,43 +133,97 @@ def installed_models(key):
     return names
 
 
-def compatible_models(provider):
+def configured_models(provider):
+    """旧模型 ID 数组默认指 LLM，新格式允许按用途配置独立清单。"""
+    raw = settings.MODEL_CATALOG_MODELS.get(provider, {})
+    if isinstance(raw, list):
+        raw = {'LLM': raw}
+    if not isinstance(raw, dict):
+        raise CatalogError('模型清单配置必须为对象或数组')
+    for kind, names in raw.items():
+        if kind not in providers.ADAPTER_FIELDS[provider] or not isinstance(names, list):
+            raise CatalogError('模型清单类型或格式错误')
+        if any(
+            not isinstance(name, str) or not 0 < len(name) <= 128 or not name.isprintable() or name.strip() != name
+            for name in names
+        ):
+            raise CatalogError('无效的模型标识')
+    return raw
+
+
+def compatible_models(provider, configured):
     """无查询接口时使用部署者提供的对话模型 ID，Ollama 同时列出已安装模型。"""
-    configured = settings.MODEL_CATALOG_MODELS.get(provider, [])
-    if not isinstance(configured, list):
-        raise CatalogError('模型 ID 配置必须为列表')
     key = settings.MODEL_CATALOG_API_KEYS.get(provider)
     if provider == endpoints.OLLAMA:
         if not settings.MODEL_PROVIDER_ENDPOINTS.get(provider):
             return []
         configured = [*configured, *installed_models(key)]
-    elif not configured and key and provider != endpoints.SPARK:
+    elif not configured and key and (provider in endpoints.CLOUD_BASES or provider in endpoints.SELF_HOSTED):
         url = endpoints.service_url(provider)
-        return request_models(url.netloc, url.path + '/models', endpoints.bearer(key))
+        path = url.path + ('/v1' if provider in endpoints.SELF_HOSTED else '') + '/models'
+        return request_models(url.netloc, path, endpoints.bearer(key), local_http=url.scheme == 'http')
     return [{'id': name} for name in configured]
+
+
+def inferred_type(row):
+    """兼容模型查询接口没有统一类型标识，按明确能力或用途名称划分。"""
+    name = row.get('id', '')
+    if not isinstance(name, str):
+        raise CatalogError('无效的模型标识')
+    name = name.lower()
+    if 'embed' in name or name.startswith(('bge-', 'nomic-embed')):
+        return 'RERANKER' if 'rerank' in name else 'EMBEDDING'
+    if 'rerank' in name:
+        return 'RERANKER'
+    if 'tts' in name:
+        return 'TTS'
+    if 'whisper' in name or 'transcribe' in name:
+        return 'STT'
+    return 'LLM'
 
 
 def refresh_catalog(provider):
     """目录凭据只在 Worker 中读取，不进入任务消息、缓存或日志。未配置时跳过。"""
+    if provider not in providers.ADAPTER_FIELDS:
+        raise CatalogError('无效的模型供应商')
+    configured = configured_models(provider)
+    rows = None
     if provider == providers.WENXIN:
         key = settings.QIANFAN_CATALOG_API_KEY
-        if not key:
-            return 0
-        rows = request_models(providers.QIANFAN_HOST, '/v2/models', {'Authorization': 'Bearer ' + key})
+        if key and 'LLM' not in configured:
+            rows = request_models(providers.QIANFAN_HOST, '/v2/models', {'Authorization': 'Bearer ' + key})
     elif provider == providers.AZURE:
         key = settings.AZURE_OPENAI_CATALOG_API_KEY
         endpoint = settings.AZURE_OPENAI_CATALOG_ENDPOINT
-        if not key or not endpoint:
-            return 0
-        host = providers.azure_host(endpoint)
-        query = urlencode({'api-version': settings.AZURE_OPENAI_API_VERSION})
-        rows = request_models(host, '/openai/models?' + query, {'api-key': key})
-    elif provider in providers.ADAPTER_FIELDS:
-        rows = compatible_models(provider)
-        if not rows:
-            return 0
+        if key and endpoint and 'LLM' not in configured:
+            host = providers.azure_host(endpoint)
+            query = urlencode({'api-version': settings.AZURE_OPENAI_API_VERSION})
+            rows = request_models(host, '/openai/models?' + query, {'api-key': key})
     else:
-        raise CatalogError('无效的模型供应商')
-
-    # 完整响应先在事务外解析，失败时保留上次成功的结果。
-    return model_catalog.publish(provider, public_models(provider, rows))
+        rows = compatible_models(provider, configured.get('LLM', []))
+    # 一个供应商的各类型使用同一事务提交；上游响应异常时不留下半次更新。
+    groups = {
+        kind: {name: {'label': name, 'retired_at': None} for name in names}
+        for kind, names in configured.items()
+        if names
+    }
+    if provider in (providers.WENXIN, providers.AZURE):
+        # 区分未配置（无需同步）与空响应（视为异常，保留旧目录）。
+        if rows is not None:
+            groups['LLM'] = public_models(provider, rows)
+    else:
+        plain = []
+        assigned = {name for entries in groups.values() for name in entries}
+        for row in rows:
+            kind = inferred_type(row)
+            name = row.get('id')
+            if name in assigned or kind not in providers.ADAPTER_FIELDS[provider]:
+                continue
+            if kind == 'LLM':
+                plain.append(row)
+            elif kind not in configured and name and len(name) <= 128 and name.isprintable():
+                groups.setdefault(kind, {})[name] = {'label': name, 'retired_at': None}
+        if plain:
+            groups.setdefault('LLM', {}).update(public_models(provider, plain))
+    with transaction.atomic():
+        return sum(model_catalog.publish(provider, entries, kind) for kind, entries in groups.items())

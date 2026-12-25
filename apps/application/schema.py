@@ -8,6 +8,7 @@ from core.swagger_schema import ErrorResponse
 from core.swagger_schema import StandardResponseSerializer
 
 from .authentication import ApplicationAuthentication
+from .serializers import ApplicationListSerializer
 from .serializers import ApplicationSerializer
 from .serializers import ChatSerializer
 from .serializers import KeySerializer
@@ -50,8 +51,8 @@ def response(name, data, *, paged=False):
 
 
 DETAIL = response('ApplicationDetail', ApplicationSerializer())
-APPLICATIONS = response('ApplicationList', ApplicationSerializer(many=True))
-APPLICATION_PAGE = response('ApplicationPage', ApplicationSerializer(many=True), paged=True)
+APPLICATIONS = response('ApplicationList', ApplicationListSerializer(many=True))
+APPLICATION_PAGE = response('ApplicationPage', ApplicationListSerializer(many=True), paged=True)
 PROFILE = response('ApplicationProfile', ProfileSerializer())
 LINK = response('ApplicationLink', LinkSerializer())
 KEYS = response('ApplicationKeys', KeySerializer(many=True))

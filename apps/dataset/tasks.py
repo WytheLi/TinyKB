@@ -16,6 +16,7 @@ from apps.setting.access import visible
 from core.exceptions import AppApiException
 from core.permissions import can_use_workspace
 
+from . import processing
 from . import services
 from . import web
 from .models import Dataset
@@ -62,7 +63,9 @@ def execute_job(user, operation, data, dataset_id):
     if operation == 'import':
         rows = web.import_urls(dataset, data, user)
         return {'dataset_id': dataset_id, 'documents': [str(row.pk) for row in rows]}
-    if operation == 'sync':
+    if operation in ('reindex', 'generate'):
+        processing.run(dataset, operation, data, user)
+    elif operation == 'sync':
         web.sync_web(dataset, data['sync_type'], user)
     elif operation == 'refresh':
         web.refresh_many(dataset, data['id_list'], user)

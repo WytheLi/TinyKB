@@ -1,5 +1,6 @@
 """应用关联、对话日志及人工反馈的业务操作。"""
 
+from datetime import time
 from datetime import timedelta
 
 from django.db import transaction
@@ -21,6 +22,7 @@ from apps.dataset.models import Document
 from apps.dataset.models import Paragraph
 from apps.dataset.models import Problem
 from apps.dataset.services import create_paragraph
+from apps.embedding.services import require_compatible
 from apps.setting import providers
 from apps.setting.access import require_access
 from apps.setting.access import visible
@@ -33,6 +35,7 @@ from .models import ApplicationDatasetMapping
 from .models import Chat
 from .models import ChatRecord
 from .models import VoteChoices
+from .models import WorkFlowVersion
 
 
 def available_datasets(user, owner):
@@ -46,8 +49,11 @@ def available_datasets(user, owner):
 def selected_ids(data, allowed):
     """去重并整体校验关联，非法输入不得造成部分保存。"""
     ids = set(data.get('dataset_id_list') or [])
-    if ids and allowed.filter(pk__in=ids).distinct().count() != len(ids):
-        raise ValidationError('知识库不存在或没有使用权限')
+    if ids:
+        selected = list(allowed.filter(pk__in=ids).only('pk', 'embedding_mode_id').distinct())
+        if len(selected) != len(ids):
+            raise ValidationError('知识库不存在或没有使用权限')
+        require_compatible(selected)
     return ids
 
 
@@ -85,7 +91,15 @@ def application_detail(application, user):
 
 def application_list(user, filters):
     """查询当前用户拥有或获准使用的应用。"""
-    queryset = visible(Application.objects.prefetch_related(dataset_prefetch(user)), user, 'APPLICATION')
+    # 列表不装载草稿脚本，通过子查询一次获取所有工作流的发布状态。
+    apps = (
+        Application.objects.defer('work_flow')
+        .prefetch_related(dataset_prefetch(user))
+        .annotate(has_version=Exists(WorkFlowVersion.objects.filter(application_id=OuterRef('pk'))))
+    )
+    queryset = visible(apps, user, 'APPLICATION')
+    if filters.get('type'):
+        queryset = queryset.filter(type=filters['type'])
     for field in ('name', 'desc'):
         if filters.get(field):
             queryset = queryset.filter(**{f'{field}__icontains': filters[field]})
@@ -107,7 +121,27 @@ def save_application(user, data, application=None):
         if model and application.user_id != user.pk:
             require_access(model, application.user, 'MODEL')
         application.model = model
-    for field in ('dataset_setting', 'model_setting', 'problem_optimization'):
+    if not creating and data.get('type', application.type) != application.type:
+        raise ValidationError('应用类型创建后不能修改')
+    if 'work_flow' in data:
+        from .flow.graph import validate_structure
+
+        validate_structure(data['work_flow'], draft=True)
+    for field in (
+        'dataset_setting',
+        'model_setting',
+        'problem_optimization',
+        'work_flow',
+        'model_params_setting',
+        'problem_optimization_prompt',
+        'type',
+        'clean_time',
+        'icon',
+        'tts_model_enable',
+        'stt_model_enable',
+        'tts_type',
+        'tts_model_params_setting',
+    ):
         if field in data:
             setattr(application, field, data[field])
     for field in ('name', 'desc', 'prologue', 'example'):
@@ -115,6 +149,26 @@ def save_application(user, data, application=None):
             setattr(application, field, data[field] or ([] if field == 'example' else ''))
     if 'multiple_rounds_dialogue' in data:
         application.dialogue_number = 3 if data['multiple_rounds_dialogue'] else 0
+    if 'dialogue_number' in data:
+        application.dialogue_number = data['dialogue_number']
+    for attr, kind in [('tts_model_id', 'TTS'), ('stt_model_id', 'STT')]:
+        if attr in data and data[attr] != getattr(application, attr):
+            if data[attr]:
+                speech = get_object_or_404(Model, pk=data[attr], model_type=kind)
+                require_access(speech, user, 'MODEL')
+                require_access(speech, application.user, 'MODEL')
+                providers.check_model(speech, kind)
+            setattr(application, attr, data[attr])
+    if application.stt_model_enable and not application.stt_model_id:
+        raise ValidationError('请选择语音识别模型')
+    if application.tts_model_enable and application.tts_type == 'TTS' and not application.tts_model_id:
+        raise ValidationError('请选择语音合成模型')
+    if (
+        application.model_id
+        and application.model_params_setting
+        and ('model_id' in data or 'model_params_setting' in data)
+    ):
+        providers.model_parameters(application.model, application.model_params_setting)
     application.updated_by = user
     application.save()
     if creating:
@@ -144,8 +198,16 @@ def delete_application(application):
 
 def chat_list(application, filters):
     """按最近天数和摘要筛选，对每个会话统计轮数、投票和标注数。"""
-    since = timezone.now() - timedelta(days=filters['history_day'])
-    chats = Chat.objects.filter(application=application, created_at__gte=since)
+    chats = Chat.objects.filter(application=application)
+    if filters.get('start_time'):
+        end = filters['end_time']
+        if timezone.localtime(end).time() == time.min:
+            end = end + timedelta(days=1) - timedelta(microseconds=1)
+        chats = chats.filter(created_at__range=(filters['start_time'], end))
+    elif filters.get('history_day'):
+        chats = chats.filter(created_at__gte=timezone.now() - timedelta(days=filters['history_day']))
+    if filters.get('select_ids'):
+        chats = chats.filter(pk__in=filters['select_ids'])
     if filters.get('abstract'):
         chats = chats.filter(abstract__icontains=filters['abstract'])
     # 同一个回答可有多条标注，轮数及投票统计需避免关联行重复计数。
@@ -191,7 +253,7 @@ def get_record(application, chat_id, record_id, *, lock=False):
 def vote(application, chat_id, record_id, status, guest=None):
     """只能先取消再改投，按修改前的状态撤回计数。"""
     record = get_record(application, chat_id, record_id, lock=True)
-    if guest and record.chat.participant != guest:
+    if guest and (record.chat.participant != guest or record.chat.is_deleted):
         raise PermissionDenied()
     previous = record.vote_status
     if previous != VoteChoices.UN_VOTE and status != VoteChoices.UN_VOTE:
@@ -216,7 +278,8 @@ def improve(application, chat_id, record_id, dataset_id, document_id, user, data
     record = get_record(application, chat_id, record_id, lock=True)
     # 知识库的关联问题长度受模型限制，完整原问题始终保存在对话日志。
     limit = Problem._meta.get_field('content').max_length
-    paragraph = create_paragraph(document, {**data, 'problem_list': [record.problem_text[:limit]]}, user)
+    problem = data.pop('problem_text', record.problem_text)
+    paragraph = create_paragraph(document, {**data, 'problem_list': [problem[:limit]]}, user)
     record.improvements.add(paragraph)
     record.updated_by = user
     record.save(update_fields=['updated_by', 'updated_at'])

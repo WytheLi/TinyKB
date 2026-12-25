@@ -27,22 +27,26 @@ def chat_path(url):
 def signed_url(credentials):
     """按星火鉴权格式对主机、日期和请求行签名，不记录带签名的完整地址。"""
     path = chat_path(credentials['spark_api_url'])
+    return f'wss://{HOST}{path}?' + signed_query(credentials, HOST, path)
+
+
+def signed_query(credentials, host, path, method='GET'):
+    """对话、语音和向量接口共用签名规则，请求地址由各适配器固定。"""
     date = formatdate(usegmt=True)
-    message = f'host: {HOST}\ndate: {date}\nGET {path} HTTP/1.1'
+    message = f'host: {host}\ndate: {date}\n{method} {path} HTTP/1.1'
     digest = hmac.digest(credentials['spark_api_secret'].encode(), message.encode(), 'sha256')
     key = credentials['spark_api_key']
     signature = base64.b64encode(digest).decode()
     auth = f'api_key="{key}", algorithm="hmac-sha256", headers="host date request-line", signature="{signature}"'
-    query = urlencode({'authorization': base64.b64encode(auth.encode()).decode(), 'date': date, 'host': HOST})
-    return f'wss://{HOST}{path}?{query}'
+    return urlencode({'authorization': base64.b64encode(auth.encode()).decode(), 'date': date, 'host': host})
 
 
-def generate(name, credentials, messages):
+def generate(name, credentials, messages, params=None):
     """一次对话使用一个连接，收到结束帧前断开时按流中断处理。"""
     url = signed_url(credentials)
     body = {
         'header': {'app_id': credentials['spark_app_id']},
-        'parameter': {'chat': {'domain': name}},
+        'parameter': {'chat': {'domain': name, **(params or {})}},
         'payload': {'message': {'text': messages}},
     }
     try:

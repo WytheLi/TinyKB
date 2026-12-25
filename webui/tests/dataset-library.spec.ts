@@ -18,7 +18,7 @@ async function mockWorkspace(page: Page) {
     const req = route.request()
     const path = new URL(req.url()).pathname.slice(4)
     const method = req.method()
-    const upload = path === '/dataset/document/split'
+    const upload = req.headers()['content-type']?.includes('multipart/form-data')
     const data = upload ? null : req.postDataJSON()
     if (method !== 'GET' && !upload) writes.push({ method, path, data })
     const response: Record<string, unknown> = {
@@ -26,6 +26,9 @@ async function mockWorkspace(page: Page) {
       '/dataset/guide': { id: 'guide', name: '手册', type: '0' },
       '/dataset/document/split_pattern': [],
       '/dataset/document/split': [{ name: '说明.md', content: [{ title: '安装', content: '启动服务' }] }],
+      '/model': [{ id: 'emb', name: '中文向量', model_name: 'vector', is_active: true, status: 'SUCCESS' }],
+      '/dataset/guide/model': [{ id: 'llm', name: '问答模型', model_name: 'chat' }],
+      '/dataset/guide/document/qa': [document],
       '/dataset/guide/document': [document],
       '/dataset/guide/document/1/10': result([document]),
       '/dataset/guide/document/doc/paragraph/1/10': result([paragraph]),
@@ -95,4 +98,53 @@ test('批量切换文档命中方式时提交所选编号与阈值', async ({ pa
     method: 'PUT', path: '/dataset/guide/document/batch_hit_handling',
     data: { id_list: ['doc'], hit_handling_method: 'directly_return', directly_return_similarity: 1.25 }
   })
+})
+
+test('生成关联问题前保留分段占位符并提交模型及文档', async ({ page }) => {
+  const writes = await mockWorkspace(page)
+  await page.goto('/dataset/guide/document')
+  await page.getByRole('row').filter({ hasText: '说明书' }).getByRole('checkbox').check()
+  await page.getByRole('button', { name: '生成关联问题' }).click()
+  const modal = page.getByRole('dialog')
+  const submit = modal.getByRole('button', { name: '开始生成' })
+  await modal.getByLabel('提示词').fill('提取问题')
+  await expect(submit).toBeDisabled()
+  await modal.getByLabel('提示词').fill('提取问题 {data}')
+  await submit.click()
+  await expect(modal).toBeHidden()
+  expect(writes).toContainEqual({
+    method: 'PUT', path: '/dataset/guide/document/batch_generate_related',
+    data: { model_id: 'llm', prompt: '提取问题 {data}', document_id_list: ['doc'] }
+  })
+})
+
+test('问题库批量关联在确认前不修改原有关系', async ({ page }) => {
+  const writes = await mockWorkspace(page)
+  await page.goto('/dataset/guide/problem')
+  await page.getByRole('row').filter({ hasText: '如何安装' }).getByRole('checkbox').check()
+  await page.getByRole('button', { name: '批量关联分段' }).click()
+  const modal = page.getByRole('dialog')
+  await modal.getByRole('button', { name: /^选\s*择$/ }).click()
+  expect(writes).toHaveLength(0)
+  await modal.getByRole('button', { name: '确认关联' }).click()
+  await expect(modal).toBeHidden()
+  expect(writes).toContainEqual({
+    method: 'POST', path: '/dataset/guide/problem/_batch',
+    data: { problem_id_list: ['q1'], paragraph_list: [{ document_id: 'doc', paragraph_id: 'para' }] }
+  })
+})
+
+test('直接上传问答文件并显示导入统计', async ({ page }) => {
+  await mockWorkspace(page)
+  await page.goto('/dataset/upload?id=guide')
+  await page.getByText('问答对', { exact: true }).click()
+  await page.locator('input[type=file]').setInputFiles({
+    name: 'table.csv', mimeType: 'text/csv', buffer: Buffer.from('分段标题,分段内容,问题\n安装,启动服务,如何安装')
+  })
+  await page.getByRole('button', { name: '下一步' }).click()
+  const call = page.waitForRequest(url => url.url().includes('/api/dataset/guide/document/qa'))
+  await page.getByRole('button', { name: '确认导入' }).click()
+  expect((await call).headers()['content-type']).toContain('multipart/form-data')
+  await expect(page.getByText('文档已导入')).toBeVisible()
+  await expect(page.getByText('说明书', { exact: true })).toBeVisible()
 })

@@ -4,6 +4,7 @@ import json
 from io import BytesIO
 from unittest.mock import patch
 
+from django.core.management import call_command
 from django.test import override_settings
 from rest_framework.exceptions import ValidationError
 
@@ -14,7 +15,6 @@ from apps.setting import spark
 from apps.setting.models import Model
 from apps.setting.models import ProviderModel
 from apps.setting.tasks import download_model
-from scripts.init_model_providers import initialize_providers
 
 from .test_settings import SettingsCase
 
@@ -32,7 +32,7 @@ class AdapterTests(SettingsCase):
     def setUpTestData(cls):
         """预登记所有适配器，模拟本地服务上架一个可下载的基础模型。"""
         super().setUpTestData()
-        initialize_providers()
+        call_command('init_model_providers', verbosity=0)
         ProviderModel.objects.create(provider_id=endpoints.OLLAMA, model_name='local:small', display_name='测试模型')
         cls.local = {
             'name': '本地助手',
@@ -47,7 +47,9 @@ class AdapterTests(SettingsCase):
         with patch.object(catalog_sync, 'request_models') as request:
             request.return_value = [{'id': 'chat-test'}, {'id': 'embedding-test'}, {'id': 'ft:private'}]
             self.assertEqual(catalog_sync.refresh_catalog(endpoints.DEEPSEEK), 1)
-            request.assert_called_once_with('api.deepseek.com', '/models', {'Authorization': 'Bearer directory'})
+            request.assert_called_once_with(
+                'api.deepseek.com', '/models', {'Authorization': 'Bearer directory'}, local_http=False
+            )
         payload = {
             'name': '客服',
             'provider': endpoints.DEEPSEEK,

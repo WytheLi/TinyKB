@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.management import call_command
 from django.utils import timezone
 from openpyxl import load_workbook
 from PIL import Image
@@ -29,7 +30,6 @@ from apps.setting.models import TeamMember
 from apps.setting.models import TeamMemberPermission
 from apps.users.tests.fixtures import make_existing_user
 from core.authentication import issue_token
-from scripts.init_model_providers import initialize_providers
 
 
 class ConfigurationTests(APITestCase):
@@ -38,7 +38,7 @@ class ConfigurationTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
         """生成可查询和可标注的文档，供不同用户身份访问。"""
-        initialize_providers()
+        call_command('init_model_providers', verbosity=0)
         cls.owner = make_existing_user('configuser', 'configuser@example.com', 'test-password')
         cls.model = Model.objects.create(
             name='聊天模型', user=cls.owner, provider=providers.AZURE, model_name='gpt-4-0613', credential=''

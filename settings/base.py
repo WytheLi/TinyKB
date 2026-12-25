@@ -61,6 +61,7 @@ INSTALLED_APPS = [
     'apps.dataset',
     'apps.embedding',
     'apps.application',
+    'apps.function_lib',
 ]
 
 MIDDLEWARE = [
@@ -126,6 +127,10 @@ AZURE_OPENAI_CATALOG_API_KEY = env('AZURE_OPENAI_CATALOG_API_KEY', default='').s
 MODEL_PROVIDER_ENDPOINTS = env.json('MODEL_PROVIDER_ENDPOINTS', default={})
 MODEL_CATALOG_API_KEYS = env.json('MODEL_CATALOG_API_KEYS', default={})
 MODEL_CATALOG_MODELS = env.json('MODEL_CATALOG_MODELS', default={})
+MODEL_LOCAL_PATHS = env.json('MODEL_LOCAL_PATHS', default={})
+# 未配置独立沙箱时只允许受限的纯数据函数。
+FUNCTION_SANDBOX_URL = env('FUNCTION_SANDBOX_URL', default='')
+FUNCTION_SANDBOX_TOKEN = env('FUNCTION_SANDBOX_TOKEN', default='')
 # 限制单次同步抓取数量，避免指向大型站点时耗尽工作进程。
 WEB_SYNC_MAX_PAGES = max(1, min(100, env.int('WEB_SYNC_MAX_PAGES', default=20)))
 
@@ -216,6 +221,11 @@ CELERY_TASK_IGNORE_RESULT = True
 CELERY_WORKER_HIJACK_ROOT_LOGGER = False
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_BEAT_SCHEDULE = {
+    'clean-application-history': {
+        'task': 'apps.application.tasks.clean_application_history',
+        'schedule': crontab(hour=3, minute=15),
+        'options': {'expires': 3600},
+    },
     'refresh-provider-models': {
         'task': 'apps.setting.tasks.refresh_provider_models',
         'schedule': crontab(minute='*/30'),
@@ -242,6 +252,8 @@ REST_FRAMEWORK = {
 # OpenAPI 3.0接口文档
 SPECTACULAR_SETTINGS = {
     'ENUM_NAME_OVERRIDES': {
+        'ApplicationType': [('SIMPLE', '简易'), ('WORK_FLOW', '工作流')],
+        'FunctionFieldType': ['string', 'int', 'float', 'array', 'dict'],
         'ResourceKindEnum': [('DATASET', '数据集'), ('APPLICATION', '应用')],
         'VerificationPurposeEnum': ['register', 'reset_password'],
     },

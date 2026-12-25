@@ -54,9 +54,9 @@ def compile_patterns(patterns):
 def split_text(text, filename='page.md', patterns=None, with_filter=True, limit=4096):
     """按用户指定的标题层级切分，按匹配位置处理重名标题并保留前言。"""
     text = text.removeprefix('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
-    limit = min(4096, max(50, limit or 4096))
+    limit = min(100000, max(50, limit or 4096))
     if not patterns:
-        if filename.lower().endswith(('.md', '.markdown', '.docx', '.doc', '.pdf', '.txt')):
+        if filename.lower().endswith(('.md', '.markdown', '.html', '.htm', '.docx', '.doc', '.pdf', '.txt')):
             patterns = ['^' + '#' * level + r'[ \t]+.*' for level in range(1, 7)]
             if filename.lower().endswith(('.txt', '.pdf')):
                 patterns.append(r'\n{2,}')

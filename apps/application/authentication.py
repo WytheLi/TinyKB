@@ -7,6 +7,8 @@ from uuid import UUID
 from uuid import uuid4
 
 from django.conf import settings
+from django.contrib.auth.hashers import check_password
+from django.core.cache import cache
 from django.core.cache import caches
 from django.db import transaction
 from django.shortcuts import get_object_or_404
@@ -50,7 +52,7 @@ def fingerprint(value):
     return sha256(value.encode()).hexdigest()
 
 
-def exchange_access_token(access_token, previous=''):
+def exchange_access_token(access_token, previous='', password='', client=''):
     """公开链接换取独立、限时的访客会话。"""
     link = ApplicationAccessToken.objects.filter(
         access_token=access_token, is_active=True, application__user__is_active=True
@@ -61,14 +63,36 @@ def exchange_access_token(access_token, previous=''):
     store = caches['token_cache']
     session = store.get('visitor:' + fingerprint(previous)) if previous.startswith('chat-') else None
     client_id = str(uuid4())
-    if session and session['link'] == fingerprint(access_token):
+    verifier = fingerprint(link.password_hash if link.authentication else '')
+    trusted = bool(session and session['link'] == fingerprint(access_token) and session.get('verifier') == verifier)
+    if link.authentication and not trusted:
+        # 限制每个来源重复尝试。只记录摘要和次数，绝不缓存原始口令。
+        key = 'share-login:' + fingerprint(access_token + ':' + client)
+        if not password:
+            raise PermissionDenied('请输入访问密码')
+        cache.add(key, 0, 300)
+        if cache.incr(key) > 10:
+            raise Throttled(detail='尝试过于频繁，请稍后再试')
+        if not check_password(password, link.password_hash):
+            raise PermissionDenied('访问密码错误')
+        cache.delete(key)
+    if trusted:
         client_id = session.get('client_id', client_id)
     token = 'chat-' + token_urlsafe(32)
     # 访客标识跨过当日额度窗口，复用标识仍须提供公开链接，不能延长旧聊天凭证的调用权限。
-    store.set('visitor:' + fingerprint(token), {'client_id': client_id, 'link': fingerprint(access_token)}, 86400)
+    store.set(
+        'visitor:' + fingerprint(token),
+        {'client_id': client_id, 'link': fingerprint(access_token), 'verifier': verifier},
+        86400,
+    )
     store.set(
         'guest:' + fingerprint(token),
-        {'application_id': str(link.application_id), 'link': fingerprint(access_token), 'client_id': client_id},
+        {
+            'application_id': str(link.application_id),
+            'link': fingerprint(access_token),
+            'client_id': client_id,
+            'verifier': verifier,
+        },
         timeout=settings.JWT_EXPIRATION_DELTA,
     )
     return token
@@ -120,6 +144,8 @@ class ApplicationAuthentication(JWTTokenAuthentication):
             .first()
         )
         if not link or not constant_time_compare(fingerprint(link.access_token), session['link']):
+            raise AppAuthenticationFailed()
+        if link.authentication and session.get('verifier') != fingerprint(link.password_hash):
             raise AppAuthenticationFailed()
         visitor = session.get('client_id') or str(UUID(digest[:32]))
         return link.application.user, ApplicationAuth(link.application, 'guest:' + visitor, True, link=link)

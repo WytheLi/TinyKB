@@ -4,14 +4,21 @@ import math
 import re
 import unicodedata
 from collections import Counter
+from collections import defaultdict
 from heapq import nlargest
+from itertools import batched
 
 from django.conf import settings
+from django.db import connection
 from django.db import transaction
 from django.db.models import prefetch_related_objects
+from rest_framework.exceptions import ValidationError
 
+from apps.dataset.models import Dataset
 from apps.dataset.models import Paragraph
 from apps.dataset.models import Status
+from apps.setting import providers
+from core.exceptions import AppApiException
 
 from . import keywords
 from . import semantic
@@ -38,24 +45,91 @@ def vectorize(text):
     return {term: round(value / norm, 10) for term, value in weights.items()}
 
 
-def index_rows(paragraph, problems):
-    """正文和每条关联问题分别生成索引，保留实际命中来源。"""
-    yield Embedding(
-        source_id=paragraph.pk,
-        source_type=SourceType.PARAGRAPH,
-        paragraph=paragraph,
-        embedding=vectorize(f'{paragraph.title} {paragraph.content}'),
-        search_terms=keywords.terms(paragraph.content, paragraph.title),
-    )
-    for problem in problems:
-        yield Embedding(
-            source_id=problem.pk,
-            source_type=SourceType.PROBLEM,
-            paragraph=paragraph,
-            problem=problem,
-            embedding=vectorize(problem.content),
-            search_terms=keywords.terms(problem.content),
+def dense_vector(model, vector):
+    """校验并归一化供应商向量。模型标识随向量保存，防止不同模型的空间混用。"""
+    try:
+        values = [float(x) for x in vector]
+        norm = math.hypot(*values)
+        if not norm or not math.isfinite(norm):
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        raise AppApiException(502, '向量模型返回了无效向量', 502) from None
+    return {'$model': f'{model.pk}:{model.model_name}', '$dense': [value / norm for value in values]}
+
+
+def batch_index(rows):
+    """按知识库绑定的模型分批生成索引，相同问题跨段落共用一次推理。"""
+    rows = list(rows)
+    datasets = Dataset.objects.filter(pk__in={p.dataset_id for p, _ in rows}).select_related('embedding_mode')
+    models = {item.pk: item.embedding_mode for item in datasets}
+    grouped = defaultdict(list)
+    for paragraph, problems in rows:
+        model = models[paragraph.dataset_id]
+        entries = grouped[model]
+        text = f'{paragraph.title} {paragraph.content}'.strip()
+        entries.append(
+            (
+                text,
+                Embedding(
+                    source_id=paragraph.pk,
+                    source_type=SourceType.PARAGRAPH,
+                    paragraph=paragraph,
+                    search_terms=keywords.terms(paragraph.content, paragraph.title),
+                ),
+            )
         )
+        for problem in problems:
+            entries.append(
+                (
+                    problem.content,
+                    Embedding(
+                        source_id=problem.pk,
+                        source_type=SourceType.PROBLEM,
+                        paragraph=paragraph,
+                        problem=problem,
+                        search_terms=keywords.terms(problem.content),
+                    ),
+                )
+            )
+    for model, entries in grouped.items():
+        texts = dict.fromkeys(text for text, _ in entries)
+        if model is None:
+            encoded = {text: vectorize(text) for text in texts}
+        else:
+            providers.check_model(model, 'EMBEDDING')
+            encoded = {}
+            for batch in batched(texts, 32):
+                values = providers.embed(model, list(batch))
+                if len(values) != len(batch):
+                    raise AppApiException(502, '向量模型返回数量与输入不一致', 502)
+                for text, vector in zip(batch, values, strict=True):
+                    encoded[text] = dense_vector(model, vector)
+        for text, entry in entries:
+            entry.embedding = encoded[text]
+            yield entry
+
+
+def index_rows(paragraph, problems):
+    """兼容单个分段写入入口。"""
+    yield from batch_index([(paragraph, problems)])
+
+
+def query_vector(model, text):
+    """仅在实际需要向量检索时调用相应的查询向量接口。"""
+    if model is None:
+        return vectorize(text)
+    providers.check_model(model, 'EMBEDDING')
+    return dense_vector(model, providers.embed_query(model, text))
+
+
+def require_compatible(datasets):
+    """同一检索请求只能比较同一向量模型生成的分数。"""
+    if hasattr(datasets, 'values_list'):
+        ids = datasets.order_by().values_list('embedding_mode_id', flat=True).distinct()[:2]
+    else:
+        ids = {dataset.embedding_mode_id for dataset in datasets}
+    if len(ids) > 1:
+        raise ValidationError('关联的知识库需要使用相同的向量模型')
 
 
 @transaction.atomic
@@ -68,8 +142,9 @@ def reindex(paragraphs):
     # 统一在索引入口预取，既兼容普通段落列表，也不会重复查询已预取的数据。
     prefetch_related_objects(paragraphs, 'problems')
     Embedding.objects.filter(paragraph_id__in=ids).delete()
-    rows = (entry for paragraph in paragraphs for entry in index_rows(paragraph, paragraph.problems.all()))
-    Embedding.objects.bulk_create(rows, batch_size=100)
+    for group in batched(paragraphs, 100):
+        rows = batch_index((paragraph, paragraph.problems.all()) for paragraph in group)
+        Embedding.objects.bulk_create(rows, batch_size=100)
     Paragraph.objects.filter(pk__in=ids).update(status=Status.SUCCESS)
     for paragraph in paragraphs:
         paragraph.status = Status.SUCCESS
@@ -111,23 +186,37 @@ def search(
     mode = SearchMode(search_mode)
     if not dataset_ids or not query_text.strip():
         return []
-    query = vectorize(query_text) if mode != SearchMode.KEYWORDS else {}
+    query = {} if mode == SearchMode.KEYWORDS else None
+    datasets = Dataset.objects.filter(pk__in=dataset_ids)
+    if len(dataset_ids) > 1 and mode != SearchMode.KEYWORDS:
+        require_compatible(datasets)
     words = set(list(dict.fromkeys(keywords.tokenize(query_text)))[:64]) if mode != SearchMode.EMBEDDING else set()
-    if not query and not words:
+    if mode == SearchMode.KEYWORDS and not words:
         return []
     candidates = Embedding.objects.filter(
         paragraph__dataset_id__in=dataset_ids, paragraph__is_active=True, paragraph__document__is_active=True
-    ).select_related('problem', 'paragraph__document', 'paragraph__dataset')
+    ).select_related('problem', 'paragraph__document', 'paragraph__dataset__embedding_mode')
     if exclude_paragraph_ids:
         candidates = candidates.exclude(paragraph_id__in=exclude_paragraph_ids)
 
     if words:
         candidates = keywords.ranked(candidates, words, mode == SearchMode.KEYWORDS)
-    if mode == SearchMode.EMBEDDING:
+    if (
+        mode == SearchMode.EMBEDDING
+        and connection.vendor == 'postgresql'
+        and settings.VECTOR_STORE_NAME == 'pg_vector'
+    ):
+        dataset = datasets.select_related('embedding_mode').first()
+        if not dataset:
+            return []
+        query = query_vector(dataset.embedding_mode, query_text)
         candidates = semantic.matching_vectors(candidates, query, similarity)
     # 数据库按批读取索引，避免所有文档向量同时驻留内存。
     best = {}
     for item in candidates.order_by('source_type', 'id').iterator(chunk_size=100):
+        # 非原生向量检索随第一条候选一次加载模型，不对空库发出推理请求。
+        if query is None:
+            query = query_vector(item.paragraph.dataset.embedding_mode, query_text)
         # 混合模式先相加再判断阈值，避免单路分数较低的相关段落被过早过滤。
         distance = max(0, min(1.0, semantic.cosine(item, query))) if query else 0
         relevance = round(distance + keywords.score(item, words), 10)

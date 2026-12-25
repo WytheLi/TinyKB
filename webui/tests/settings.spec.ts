@@ -35,13 +35,16 @@ test('成员管理权限包含使用，取消使用会一起撤销管理', async
   await expect(manage).not.toBeChecked()
   await use.check()
   const sent = page.waitForRequest(req => req.method() === 'PUT' && req.url().endsWith('/team/member/team-id'))
-  await page.locator('.ant-drawer-footer .ant-btn-primary').click()
+  await page.locator('.permission-actions .ant-btn-primary').click()
   expect((await sent).postDataJSON().team_member_permission_list).toEqual([
     { target_id: 'item', type: 'DATASET', operate: { USE: true, MANAGE: false } }
   ])
 })
 
 test('Web 站点导入在提交时携带正文选择器', async ({ page }) => {
+  // 创建页同时加载可用向量模型。本用例沿用内置方案，不访问实际模型服务。
+  await page.route(url => url.pathname === '/api/model' && url.searchParams.get('model_type') === 'EMBEDDING',
+    route => route.fulfill({ json: { code: 200, data: [] } }))
   await page.route('**/api/dataset/document/split_pattern', route => route.fulfill({ json: { code: 200, data: [] } }))
   await page.route('**/api/dataset/web', route => route.fulfill({ json: { code: 200, data: { task_id: 'import' } } }))
   let polls = 0
@@ -113,6 +116,26 @@ test('供应商未初始化时提示联系管理员并禁用添加入口', async
   await page.goto('/template')
   await expect(page.getByText('尚未初始化模型供应商，请联系管理员。')).toBeVisible()
   await expect(page.getByRole('button', { name: '添加模型' })).toBeDisabled()
+})
+
+test('公开模型显示创建者，其他成员不能编辑参数和删除配置', async ({ page }) => {
+  await mockCatalog(page, { ...saved, user_id: 2, username: 'reader', permission_type: 'PUBLIC' })
+  const card = page.locator('.model-list .ant-card')
+  await expect(card).toContainText('reader')
+  await expect(card).toContainText('公开')
+  await expect(card.getByRole('button')).toHaveCount(0)
+})
+
+test('模型所有者可以调整参数并提交受支持的字段', async ({ page }) => {
+  const url = '**/api/model/old/model_params_form'
+  const row = { label: '温度', field: 'temperature', default_value: 0.7, input_type: 'Slider', required: true, attrs: { min: 0, max: 1, step: 0.01 } }
+  await page.route(url, route => route.fulfill({ json: { code: 200, data: route.request().method() === 'GET' ? [row] : true } }))
+  await mockCatalog(page, { ...saved, user_id: 1, permission_type: 'PRIVATE' })
+  await page.getByRole('button', { name: '参数' }).click()
+  await page.getByPlaceholder('参数名称').fill('模型温度')
+  const sent = page.waitForRequest(request => request.url().endsWith('/model_params_form') && request.method() === 'PUT')
+  await page.getByRole('button', { name: '保存参数' }).click()
+  expect((await sent).postDataJSON()).toEqual([{ ...row, label: '模型温度' }])
 })
 
 test('本地模型展示下载进度，轮询仅取状态，成功后允许编辑', async ({ page }) => {

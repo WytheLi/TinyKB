@@ -217,6 +217,9 @@ def store_pages(dataset, pages, user, *, complete=False):
 
 def create_web(data, user):
     """同步首批站点文档成功后才提交数据集。"""
+    from .services import checked_model
+
+    model = checked_model(user, data.get('embedding_mode_id'))
     meta = {'source_url': site_url(data.get('url')), 'selector': data.get('selector') or ''}
     pages = collect(meta)
     with transaction.atomic():
@@ -225,6 +228,7 @@ def create_web(data, user):
             name=data['name'],
             desc=data.get('desc', ''),
             type=Type.WEB,
+            embedding_mode=model,
             meta=meta,
             created_by=user,
             updated_by=user,

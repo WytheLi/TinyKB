@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { useRoute } from 'vue-router'
-import { Button, Input, InputNumber, Modal, Popconfirm, Spin, Switch, Table, Textarea, Upload, message } from 'ant-design-vue'
+import { Button, Input, InputNumber, InputPassword, Modal, Popconfirm, Spin, Switch, Table, Textarea, Upload, message } from 'ant-design-vue'
 import { CopyOutlined, LinkOutlined, ReloadOutlined } from '@ant-design/icons-vue'
 import { api } from '@/api/workspace'
 import { chatURL, copyText, useJob, type Application, type LinkInfo, type KeyInfo } from '@/api/application'
@@ -19,6 +19,10 @@ const selectedKey = ref<KeyInfo>()
 const limit = ref(100)
 const origins = ref('')
 const showSource = ref(false)
+const showHistory = ref(false)
+const authentication = ref(false)
+const password = ref('')
+const endpoint = location.origin + '/api' + path + '/chat/completions'
 const enabled = ref(false)
 const embed = ref(false)
 const { run, busy } = useJob()
@@ -30,7 +34,7 @@ const columns = [
 
 // 两种嵌入模式都使用公开链接，不传递管理凭据。
 const snippets = computed(() => {
-  const frame = '<iframe title="TinyKB 对话" src="' + url.value + '" style="border:0;width:100%;height:100%"></iframe>'
+  const frame = '<iframe title="TinyKB 对话" allow="microphone" src="' + url.value + '" style="border:0;width:100%;height:100%"></iframe>'
   return [
     { name: '全屏模式', code: '<div style="position:fixed;inset:0">' + frame + '</div>' },
     { name: '浮窗模式', code: '<script async defer src="' + location.origin + '/api/application/embed?protocol=' +
@@ -43,6 +47,7 @@ function updateLink(body: Partial<LinkInfo> & { access_token_reset?: boolean }) 
   void run(async () => {
     link.value = await api<LinkInfo>(path + '/access_token', 'PUT', body)
     restriction.value = false
+    password.value = ''
     message.success('访问设置已更新')
   })
 }
@@ -54,6 +59,9 @@ function editPolicy(key?: KeyInfo) {
   enabled.value = !!(key ? key.allow_cross_domain : link.value.white_active)
   origins.value = (key ? key.cross_domain_list : link.value.white_list)?.join('\n') || ''
   showSource.value = !!link.value.show_source
+  showHistory.value = link.value.show_history ?? true
+  authentication.value = !!link.value.authentication
+  password.value = ''
   limit.value = link.value.access_num ?? 100
   if (key) keySettings.value = true
   else restriction.value = true
@@ -64,7 +72,15 @@ function savePolicy() {
   const sources = [...new Set(origins.value.split('\n').map(text => text.trim()).filter(Boolean))]
   const key = selectedKey.value
   if (!key) {
-    updateLink({ show_source: showSource.value, access_num: limit.value, white_active: enabled.value, white_list: sources })
+    if (authentication.value && (!link.value?.authentication || password.value) && password.value.length < 4) {
+      message.warning('请填写至少 4 位访问密码')
+      return
+    }
+    updateLink({
+      show_source: showSource.value, show_history: showHistory.value, authentication: authentication.value,
+      password: authentication.value && password.value || undefined,
+      access_num: limit.value, white_active: enabled.value, white_list: sources
+    })
     return
   }
   void run(async () => {
@@ -109,7 +125,7 @@ onMounted(() => run(async () => {
   <Spin :spinning="busy && !app">
     <div class="wk-between">
       <h1>{{ app?.name || '应用概览' }}</h1>
-      <RouterLink :to="path + '/setting'">编辑应用 →</RouterLink>
+      <RouterLink :to="path + (app?.type === 'WORK_FLOW' ? '/workflow' : '/setting')">编辑应用 →</RouterLink>
     </div>
     <section class="wk-panel wk-stack">
       <div class="wk-toolbar">
@@ -139,13 +155,23 @@ onMounted(() => run(async () => {
       </div>
       <hr />
       <div class="wk-toolbar">API 访问凭据 <Button :loading="busy" @click="keyAction()">API Key</Button></div>
+      <label>兼容 OpenAI 的对话接口</label>
+      <Input readonly :value="endpoint">
+        <template #suffix>
+          <Button type="text" title="复制接口地址" @click="copyText(endpoint)"><CopyOutlined /></Button>
+        </template>
+      </Input>
     </section>
   </Spin>
   <StatisticsPanel v-if="app" :path="path" />
-  <Modal v-model:open="restriction" title="访问限制" :confirm-loading="busy" @ok="savePolicy"
+  <Modal v-model:open="restriction" title="访问限制" :confirm-loading="busy" @ok="savePolicy" @cancel="password = ''"
     :ok-button-props="{ disabled: limit == null }">
     <div class="wk-stack">
       <label><Switch v-model:checked="showSource" /> 显示知识来源</label>
+      <label><Switch v-model:checked="showHistory" /> 显示历史对话</label>
+      <label><Switch v-model:checked="authentication" /> 访问密码</label>
+      <InputPassword v-if="authentication" v-model:value="password" autocomplete="new-password" :maxlength="128"
+        :placeholder="link?.authentication ? '留空保留原密码' : '请设置 4 至 128 位访问密码'" />
       <label>客户端提问限制　<InputNumber v-model:value="limit" :min="0" :max="10000" :precision="0" /> 次 / 天</label>
       <label><Switch v-model:checked="enabled" /> 启用嵌入白名单</label>
       <Textarea v-if="enabled" v-model:value="origins" :rows="5" placeholder="每行一个嵌入来源，例如 https://example.com" />

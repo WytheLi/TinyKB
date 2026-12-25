@@ -18,7 +18,8 @@ const session = useUserStore()
 const form = ref<FormInstance>()
 const sending = ref(false)
 const submitting = ref(false)
-const registration = ref(true)
+// 注册开关由服务端决定，在配置返回前隐藏入口。
+const registration = ref(false)
 const fields = reactive({
   username: '',
   password: '',

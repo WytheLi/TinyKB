@@ -20,39 +20,25 @@ from rest_framework.exceptions import ValidationError
 from core.exceptions import AppApiException
 
 from . import endpoints
+from . import inference
 from . import model_catalog
+from . import parameters
 from . import spark
+from .capabilities import ADAPTER_FIELDS
+from .capabilities import AZURE
+from .capabilities import MODEL_TYPES
+from .capabilities import OPTIONAL_FIELDS
+from .capabilities import SECRET_SUFFIXES
+from .capabilities import WENXIN
 from .models import Model
 from .models import ModelProvider
 
-AZURE = 'model_azure_provider'
-WENXIN = 'model_wenxin_provider'
+# 工作流、知识库与表单端点共用同一组参数约束。
+model_parameters = parameters.model_parameters
+model_params_form = parameters.model_params_form
+
 MASK = '********'
 QIANFAN_HOST = 'qianfan.baidubce.com'
-# 代码仅登记已实现的调用协议和凭据字段，供应商名称、启用状态和模型清单由数据库管理。
-ADAPTER_FIELDS = {
-    AZURE: {'api_base': 'API 域名', 'api_key': 'API Key', 'deployment_name': '部署名', 'api_version': 'API 版本'},
-    WENXIN: {'api_key': 'API Key'},
-    **{code: {'api_key': 'API Key'} for code in (endpoints.DEEPSEEK, endpoints.QWEN, endpoints.GLM)},
-    **{
-        code: {'api_base': 'API 域名', 'api_key': 'API Key'}
-        for code in (endpoints.OPENAI, endpoints.KIMI, endpoints.OLLAMA)
-    },
-    endpoints.SPARK: {
-        'spark_api_url': 'WebSocket 地址',
-        'spark_app_id': 'APP ID',
-        'spark_api_key': 'API Key',
-        'spark_api_secret': 'API Secret',
-    },
-}
-OPTIONAL_FIELDS = {
-    (AZURE, 'api_version'),
-    (endpoints.OPENAI, 'api_base'),
-    (endpoints.KIMI, 'api_base'),
-    (endpoints.OLLAMA, 'api_base'),
-    (endpoints.OLLAMA, 'api_key'),
-}
-SECRET_SUFFIXES = ('_key', '_secret')
 # 联动表单沿用历史方法名，统一映射到三个只读的目录操作。
 CATALOG_METHODS = {
     'model_type_list': 'model_type_list',
@@ -69,17 +55,19 @@ def active_providers():
     return ModelProvider.objects.filter(is_active=True, code__in=ADAPTER_FIELDS)
 
 
-def check_model(model):
+def check_model(model, model_type='LLM'):
     """在开始流式响应前检查模型状态，让客户端能区分配置失效与网络中断。"""
     if not model.is_active:
         raise ValidationError('模型已停用')
     if model.status != Model.Status.SUCCESS:
         raise ValidationError('模型未下载完成，请检查下载状态')
-    if model.provider not in ADAPTER_FIELDS or not model_catalog.can_invoke(model.provider, model.model_name):
+    if model.model_type != model_type or model_type not in ADAPTER_FIELDS.get(model.provider, {}):
+        raise ValidationError('模型类型与当前用途不匹配')
+    if not model_catalog.can_invoke(model.provider, model.model_name, model_type):
         raise ValidationError('供应商或基础模型已停用，请联系应用管理员更换模型')
 
 
-def model_fields(provider):
+def model_fields(provider, model_type='LLM'):
     """表单与保存校验共用字段定义，密钥字段只显示占位符。"""
     return [
         {
@@ -87,27 +75,34 @@ def model_fields(provider):
             'label': label,
             'input_type': 'PasswordInput' if field.endswith(SECRET_SUFFIXES) else 'TextInput',
             'required': (provider, field) not in OPTIONAL_FIELDS,
-            'default_value': settings.AZURE_OPENAI_API_VERSION if field == 'api_version' else '',
+            'default_value': (
+                settings.AZURE_OPENAI_API_VERSION
+                if field == 'api_version'
+                else inference.SPEECH_URLS.get((provider, model_type), '') if field.endswith('_url') else ''
+            ),
             'attrs': {},
             'props_info': {},
         }
-        for field, label in ADAPTER_FIELDS[provider].items()
+        for field, label in ADAPTER_FIELDS[provider][model_type].items()
     ]
 
 
-def catalog(provider, method):
+def catalog(provider, method, model_type='LLM'):
     """按序列化器确认的操作返回公开元数据，不通过方法名反射调用。"""
     source = active_providers().filter(pk=provider).first()
     if not source:
         raise ValidationError('供应商未启用')
     if method == 'model_type_list':
-        return [{'key': '大语言模型', 'value': 'LLM'}]
+        return [{'key': MODEL_TYPES[kind], 'value': kind} for kind in ADAPTER_FIELDS[provider]]
+    if model_type not in ADAPTER_FIELDS[provider]:
+        raise ValidationError('供应商不支持该模型类型')
     if method == 'model_list':
         return [
-            {'name': name, 'model_type': 'LLM', 'desc': label} for name, label in model_catalog.choices(source).items()
+            {'name': name, 'model_type': model_type, 'desc': label}
+            for name, label in model_catalog.choices(source, model_type).items()
         ]
     if method == 'model_form':
-        return model_fields(provider)
+        return model_fields(provider, model_type)
     raise ValidationError('不支持的供应商操作')
 
 
@@ -166,10 +161,10 @@ def post(host, path, data, headers, *, local_http=False):
         conn.close()
 
 
-def generate(provider, name, credentials, messages):
+def generate(provider, name, credentials, messages, params=None):
     """将各家供应商的流式返回统一转换为增量文本。"""
     headers = {}
-    body = {'messages': messages, 'stream': True}
+    body = {'messages': messages, 'stream': True, **(params or {})}
     local_http = False
     if provider == AZURE:
         host = azure_host(credentials['api_base'])
@@ -185,13 +180,16 @@ def generate(provider, name, credentials, messages):
         headers['Authorization'] = 'Bearer ' + credentials['api_key']
         body['model'] = name
     elif provider == endpoints.SPARK:
-        yield from spark.generate(name, credentials, messages)
+        yield from spark.generate(name, credentials, messages, params)
         return
-    elif provider in endpoints.CLOUD_BASES or provider == endpoints.OLLAMA:
-        url = endpoints.service_url(provider)
+    elif provider in (endpoints.BEDROCK, endpoints.TENCENT):
+        yield from inference.cloud_chat(provider, name, credentials, messages, params or {})
+        return
+    elif provider in endpoints.CLOUD_BASES or provider in endpoints.SELF_HOSTED:
+        url = endpoints.service_url(provider, credentials.get('api_base'))
         host = url.netloc
         local_http = url.scheme == 'http'
-        path = url.path + ('/v1' if provider == endpoints.OLLAMA else '') + '/chat/completions'
+        path = url.path + ('/v1' if provider in endpoints.SELF_HOSTED else '') + '/chat/completions'
         headers = endpoints.bearer(credentials.get('api_key'))
         body['model'] = name
     else:
@@ -225,6 +223,37 @@ def generate(provider, name, credentials, messages):
             raise AppApiException(502, '供应商响应中断，请重试', 502)
 
 
-def chat(model, messages):
+def chat(model, messages, params=None):
     """每轮对话已由 selected_model 校验模型状态，发送时才解密凭据。"""
-    yield from generate(model.provider, model.model_name, decrypt(model.credential), messages)
+    values = model_parameters(model, params)
+    yield from generate(model.provider, model.model_name, decrypt(model.credential), messages, values)
+
+
+def complete(model, messages, params=None):
+    """非流式调用复用流式供应商协议与错误处理。"""
+    return ''.join(chat(model, messages, params))
+
+
+def embed(model, texts):
+    """批量计算文本向量，返回结果与输入顺序一一对应。"""
+    return inference.embed(model, decrypt(model.credential), texts)
+
+
+def embed_query(model, text):
+    """将搜索问题编码到知识库使用的向量空间。"""
+    return inference.embed(model, decrypt(model.credential), [text], query=True)[0]
+
+
+def rerank(model, query, documents, top_n=None):
+    """带原始元数据返回按相关度重排的文档。"""
+    return inference.rerank(model, decrypt(model.credential), query, documents, top_n)
+
+
+def speech_to_text(model, audio, filename='audio.mp3'):
+    """将客户端录音转为纯文本。"""
+    return inference.transcribe(model, decrypt(model.credential), audio, filename)
+
+
+def text_to_speech(model, text, params=None):
+    """合成音频并返回 MP3 字节。"""
+    return inference.synthesize(model, decrypt(model.credential), text, model_parameters(model, params))

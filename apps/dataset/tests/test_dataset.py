@@ -74,11 +74,11 @@ class DatasetTests(APITestCase):
         document = Document.objects.create(dataset=self.dataset, name='示例')
         paragraphs = f'{self.docs}/{document.pk}/paragraph'
         for path, params in (
-            (ROOT, {'name': '名' * 21}),
+            (ROOT, {'name': '名' * 65}),
             (ROOT, {'desc': '长' * 257}),
             (self.docs, {'name': '名' * 151}),
             (paragraphs, {'title': '题' * 257}),
-            (paragraphs, {'content': '文' * 4097}),
+            (paragraphs, {'content': '文' * 102401}),
         ):
             for suffix in ('', '/1/10'):
                 with self.subTest(path=path + suffix, key=next(iter(params))):
@@ -92,7 +92,7 @@ class DatasetTests(APITestCase):
     def test_validate_before_reading_uploads(self, split):
         """超出分段上限、无效规则和超限文件都不能进入读取阶段。"""
         url = ROOT + '/document/split'
-        for params in ({'limit': 49}, {'limit': 4097}, {'patterns': ['[']}):
+        for params in ({'limit': 49}, {'limit': 100001}, {'patterns': ['[']}):
             params['file'] = SimpleUploadedFile('a.txt', b'example')
             self.assertEqual(self.client.post(url, params, format='multipart').status_code, 400)
         small = SimpleUploadedFile('a.txt', b'example')
@@ -168,7 +168,7 @@ class DatasetTests(APITestCase):
     def test_batch_and_nested_ownership(self):
         """批量数据必须整体合法，其他知识库中的文档不能通过当前路径访问。"""
         good = {'name': '普通文档', 'paragraphs': [{'title': '问候', 'content': '你好'}]}
-        bad = {'name': '超长', 'paragraphs': [{'content': '段' * 4097}]}
+        bad = {'name': '超长', 'paragraphs': [{'content': '段' * 102401}]}
         batch = self.docs + '/_bach'
         self.assertEqual(self.client.post(batch, [good, bad], format='json').status_code, 400)
         self.assertFalse(Document.objects.exists())
@@ -414,5 +414,5 @@ class DatasetTests(APITestCase):
         self.assertEqual(len(hits), 2)
         self.assertEqual(hits[0]['paragraph_id'], str(winner.pk))
         self.assertGreater(hits[0]['comprehensive_score'], hits[1]['comprehensive_score'])
-        bad = {'query_text': '网络', 'top_number': 11, 'similarity': -1}
+        bad = {'query_text': '网络', 'top_number': 101, 'similarity': -1}
         self.assertEqual(self.client.get(self.url + '/hit_test', bad).status_code, 400)

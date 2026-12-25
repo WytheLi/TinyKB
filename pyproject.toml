@@ -32,6 +32,12 @@ dependencies = [
     "pillow>=11",
     "openpyxl>=3.1,<4",
     "websocket-client>=1.8,<2",
+    "xlrd>=2.0.1,<3",
+    "requests>=2.32,<3",
+    "pymupdf>=1.24,<2",
+    "boto3>=1.35,<2",
+    "dashscope>=1.20,<2",
+    "tencentcloud-sdk-python-hunyuan>=3.0,<4",
 ]
 
 [project.optional-dependencies]
@@ -46,11 +52,12 @@ include = '''
     \.py$
   | \.pyi$
 '''
-exclude = '''
+force-exclude = '''
     /\.git/
   | /\.venv/
   | /__pycache__/
   | /venv/
+  | /migrations/
 '''
 
 [tool.isort]

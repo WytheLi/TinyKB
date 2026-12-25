@@ -21,7 +21,7 @@ async function workspace(page: Page) {
     const url = new URL(request.url())
     const path = url.pathname.substring(4)
     const method = request.method()
-    const body = request.postDataJSON()
+    const body = request.headers()['content-type']?.includes('multipart') ? undefined : request.postDataJSON()
     calls.push({ path: path + url.search, method, body, auth: request.headers().authorization })
     if (path === '/application/chat_message/chat') {
       const chunks = [
@@ -47,6 +47,12 @@ async function workspace(page: Page) {
       '/application/profile': { ...app, show_source: true },
       '/application/assistant/chat/chat/chat_record/record': { ...turn, paragraph_list: [paragraph] },
       '/application/chat/open': 'chat',
+      '/application/chat_workflow/open': 'chat',
+      '/application/assistant/work_flow_version': [{ id: 'first', name: '首次发布' }],
+      '/application/assistant/chat/client/1/20': { records: [{ id: 'chat', abstract: '历史提问' }], total: 1, current: 1, size: 20 },
+      '/application/assistant/chat/chat/chat_record/1/100': {
+        records: [{ ...turn, form_data: { name: '小张', removed: '旧字段' } }], total: 1, current: 1, size: 100
+      },
       '/application/assistant/chat/open': 'chat',
       '/application/assistant/chat/1/20': {
         records: [{ id: 'chat', abstract: '导入指南', chat_record_count: 1, mark_sum: 0 }], total: 1, current: 1, size: 20
@@ -75,7 +81,7 @@ test('创建应用前可用选择的知识库调试，保存后返回列表', as
   await page.getByRole('button', { name: '添加关联知识库' }).click()
   await page.getByText(dataset.name, { exact: true }).click()
   await page.getByRole('dialog').getByRole('button', { name: /确\s*定/ }).click()
-  await page.getByPlaceholder('请输入问题').fill('如何上传？')
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('如何上传？')
   await page.getByRole('button', { name: '发送' }).click()
   await expect(page.locator('.answer strong')).toHaveText('上传文档')
   expect(calls.find(c => c.path === '/application/chat/open')?.body).toMatchObject({ dataset_id_list: ['knowledge'] })
@@ -138,7 +144,7 @@ test('重新生成成功后，先前中断且未保存的回答不能投票', as
     body: 'data: {"id":"partial","content":"未完成"}\n\ndata: {"id":"partial","error":"流中断","is_end":true}\n\n'
   }), { times: 1 })
   await page.goto('/chat/shared')
-  await page.getByPlaceholder('请输入问题').fill('如何导入？')
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('如何导入？')
   await page.getByRole('button', { name: '发送' }).click()
   const first = page.getByRole('article').first()
   await expect(first.getByText('回答未完成')).toBeVisible()
@@ -160,7 +166,7 @@ test('预览与保存共用检索方式、问题优化、提示词和未命中�
   await dialog.getByText('指定回答', { exact: true }).click()
   await dialog.getByPlaceholder('请输入指定回答').fill('请联系帮助台')
   await dialog.getByRole('button', { name: /确\s*定/ }).click()
-  await page.getByPlaceholder('请输入问题').fill('流程是什么？')
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('流程是什么？')
   await page.getByRole('button', { name: '发送' }).click()
   await expect(page.locator('.answer strong')).toHaveText('上传文档')
   await page.getByRole('button', { name: '创建', exact: true }).click()
@@ -178,7 +184,7 @@ test('预览与保存共用检索方式、问题优化、提示词和未命中�
 test('公开聊天查看引用、重新生成并在刷新后沿用访客身份', async ({ page }) => {
   const calls = await workspace(page)
   await page.goto('/ui/chat/shared')
-  await page.getByPlaceholder('请输入问题').fill('怎么导入？')
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('怎么导入？')
   await page.getByRole('button', { name: '发送' }).click()
   await page.getByRole('button', { name: '知识来源' }).click()
   await expect(page.getByRole('dialog').getByText('导入说明')).toBeVisible()
@@ -190,7 +196,7 @@ test('公开聊天查看引用、重新生成并在刷新后沿用访客身份',
     { message: '怎么导入？', stream: true, re_chat: false }, { message: '怎么导入？', stream: true, re_chat: true }
   ])
   await page.reload()
-  await expect(page.getByPlaceholder('请输入问题')).toBeVisible()
+  await expect(page.getByPlaceholder('请输入问题', { exact: true })).toBeVisible()
   expect(calls.filter(c => c.path === '/application/authentication').at(-1)?.auth).toBe('JWT visitor')
 })
 
@@ -269,4 +275,90 @@ test('从日志选择问答并将改进内容保存至指定知识库文档', as
   await page.getByRole('button', { name: '修改标注' }).click()
   await expect.poll(() => calls.find(c => c.method === 'GET' && c.path.endsWith('/improve'))?.path)
     .toBe('/application/assistant/chat/chat/chat_record/record/improve')
+})
+
+test('工作流点击接入节点，调试与发布使用同一张图，查看历史不会覆盖草稿', async ({ page }) => {
+  const calls = await workspace(page)
+  const data = { ...app, type: 'WORK_FLOW', work_flow: { nodes: [], edges: [] } }
+  await page.route('**/api/application/assistant', route => route.request().method() === 'GET'
+    ? route.fulfill({ json: { code: 200, data } }) : route.fallback())
+  await page.route('**/api/application/assistant/work_flow_version/first', route =>
+    route.fulfill({ json: { code: 200, data: { ...data, name: '历史应用' } } }))
+  await page.goto('/application/assistant/workflow')
+  await expect(page.getByRole('button', { name: '保存草稿' })).toBeEnabled()
+  await page.getByRole('button', { name: '指定回复' }).click()
+  await page.getByPlaceholder('请输入回复内容').fill('收到：{{开始.question}}')
+  await page.getByRole('button', { name: '保存草稿' }).click()
+  await expect(page.getByText('草稿已保存')).toBeVisible()
+  const draft = calls.find(c => c.path === '/application/assistant' && c.method === 'PUT')?.body
+  expect(draft).toMatchObject({ work_flow: {
+    nodes: [{ type: 'base-node' }, { type: 'start-node' }, { type: 'reply-node', properties: {
+      node_data: { reply_type: 'content', content: '收到：{{开始.question}}' }
+    } }],
+    edges: [{ sourceNodeId: 'start-node', sourceAnchorId: 'start-node_right' }]
+  } })
+  await page.getByRole('button', { name: '调试' }).click()
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('测试')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.locator('.answer strong')).toHaveText('上传文档')
+  expect(calls.find(c => c.path === '/application/chat_workflow/open')?.body).toMatchObject(draft as Record<string, unknown>)
+  await page.locator('.ant-drawer-close:visible').click()
+  await page.getByRole('button', { name: /^发\s*布$/ }).click()
+  await expect(page.getByText('发布成功')).toBeVisible()
+  expect(calls.find(c => c.path.endsWith('/publish'))?.body).toEqual(draft)
+  await page.getByRole('button', { name: '发布历史' }).click()
+  await page.getByRole('button', { name: '首次发布' }).click()
+  await expect(page.locator('.workflow header')).toContainText('历史应用')
+  await page.getByRole('button', { name: '返回草稿' }).click()
+  await expect(page.locator('.workflow .node').filter({ hasText: '收到' })).toBeVisible()
+})
+
+test('访问密码、历史续聊和清除记录全程使用访客凭证', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.route('**/api/application/authentication', route =>
+    route.fulfill({ status: 403, json: { code: 403, message: '需要密码' } }), { times: 1 })
+  await page.route('**/api/application/profile', route => route.fulfill({
+    json: { code: 200, data: { ...app, show_history: true, user_input_field_list: [
+      { label: '姓名', field: 'name', input_type: 'TextInput', required: true }
+    ] } }
+  }))
+  await page.goto('/chat/shared')
+  await page.getByPlaceholder('请输入访问密码').fill('1234')
+  await page.getByRole('button', { name: '进入对话' }).click()
+  await page.getByRole('button', { name: '历史对话' }).click()
+  await page.getByRole('button', { name: '历史提问' }).click()
+  await expect(page.locator('.answer')).toHaveText(turn.answer_text)
+  await page.getByRole('button', { name: '输入参数' }).click()
+  await expect(page.getByPlaceholder('请输入姓名')).toHaveValue('小张')
+  await page.getByPlaceholder('请输入姓名').fill('小林')
+  await page.getByPlaceholder('请输入问题', { exact: true }).fill('继续')
+  await page.getByRole('button', { name: '发送' }).click()
+  await expect(page.locator('.answer strong')).toHaveText('上传文档')
+  expect(calls.find(c => c.path.endsWith('/authentication'))?.body).toEqual({ access_token: 'shared', password: '1234' })
+  const sent = calls.find(c => c.path.endsWith('/chat_message/chat'))?.body as { form_data: Record<string, string> }
+  expect(sent.form_data).toEqual({ name: '小林' })
+  expect(calls.some(c => c.path.endsWith('/chat/open'))).toBe(false)
+  await page.getByRole('button', { name: '历史对话' }).click()
+  await page.getByTitle('删除对话').click()
+  await page.locator('.ant-popconfirm').getByRole('button', { name: /确\s*定/ }).click()
+  await expect.poll(() => calls.some(c => c.method === 'DELETE' && c.path.endsWith('/client/chat'))).toBe(true)
+  expect(calls.slice(1).every(c => c.auth === 'JWT visitor')).toBe(true)
+})
+
+test('日志勾选仅导出指定会话并可关闭自动清理', async ({ page }) => {
+  const calls = await workspace(page)
+  await page.route('**/api/application/assistant/chat/export*', route => route.fulfill({
+    contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', body: 'sample'
+  }))
+  await page.goto('/application/assistant/log')
+  await page.getByRole('row').filter({ hasText: '导入指南' }).getByRole('checkbox').check()
+  const request = page.waitForRequest(req => req.url().includes('/chat/export'))
+  await page.getByRole('button', { name: '导出选中 (1)' }).click()
+  expect((await request).postDataJSON()).toEqual({ select_ids: ['chat'] })
+  await page.getByRole('button', { name: '自动清理' }).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('spinbutton').fill('0')
+  await dialog.getByRole('button', { name: /确\s*定/ }).click()
+  await expect(page.getByText('日志保留时间已更新')).toBeVisible()
+  expect(calls.find(c => c.method === 'PUT')?.body).toEqual({ clean_time: 0 })
 })

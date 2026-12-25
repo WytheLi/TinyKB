@@ -182,6 +182,7 @@ async function exportQuestions() {
       <h2>问题</h2>
       <Button type="primary" @click="creating = true">创建问题</Button>
       <Button v-if="selected.length" type="link" @click="selected = []">取消选择（{{ selected.length }}）</Button>
+      <Button v-if="selected.length" @click="relation?.openBatch(selected)">批量关联分段</Button>
       <Button v-if="selected.length" @click="exportQuestions">导出问题</Button>
       <Button danger :disabled="!selected.length" @click="remove()">批量删除</Button>
       <InputSearch v-model:value="query" placeholder="搜索问题内容" allow-clear style="max-width: 250px" @search="search" />
@@ -238,7 +239,7 @@ async function exportQuestions() {
         </Space>
       </template>
     </Drawer>
-    <RelateDialog ref="relation" :dataset="dataset" @changed="refreshLinks" />
+    <RelateDialog ref="relation" :dataset="dataset" @changed="refreshLinks" @batch-changed="selected = []; load()" />
     <ParagraphDialog ref="editor" @saved="refreshLinks" @relations-changed="refreshLinks" />
   </section>
 </template>
